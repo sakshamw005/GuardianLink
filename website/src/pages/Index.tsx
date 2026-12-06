@@ -200,7 +200,7 @@ const Index = () => {
               { phase: 5, name: "SSL Certificate Analysis", time: "50-100ms" },
               { phase: 6, name: "Heuristic Analysis", time: "5-10ms" },
               { phase: 7, name: "Score Aggregation", time: "instant" },
-              { phase: 9, name: "Action & Logging", time: "instant" },
+              { phase: 8, name: "Action & Logging", time: "instant" },
             ].map((step, index) => (
               <motion.div
                 key={step.phase}

@@ -4,6 +4,7 @@ export interface PhaseMetric {
   name: string;
   score: number;
   max: number;
+  skipped?: boolean;
 }
 
 export interface RiskTrendPoint {

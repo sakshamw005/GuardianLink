@@ -4,7 +4,7 @@ import { Input } from "../components/ui/input";
 import { ShieldIcon } from "./ShieldIcon";
 import { ScanPhase, PhaseStatus } from "./ScanPhase";
 import { RiskScore } from "./RiskScore";
-import { Search, ExternalLink, RotateCcw, AlertCircle, Settings } from "lucide-react";
+import { Search, ExternalLink, AlertCircle, Settings, X, History, ChevronDown, ChevronUp } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import { ScanMetrics } from "../lib/types/ScanMetrics";
 const BACKEND_URL = import.meta.env.VITE_API_BASE_URL;
@@ -13,7 +13,7 @@ interface PhaseResult {
   name: string;
   score: number;
   maxScore: number;
-  status: "safe" | "warning" | "danger";
+  status: "safe" | "warning" | "danger" | "skipped";
   error?: string;
   [key: string]: unknown;
 }
@@ -39,18 +39,23 @@ interface ScanResult {
   maxScore: number;
   details?: string;
 }
-type OverallStatus = "safe" | "warning" | "danger" | "invalid";
+type OverallStatus = "safe" | "warning" | "danger" | "invalid" | "local";
 interface ScanResponseFull {
   url: string;
+  finalUrl?: string;
+  redirected?: boolean;
+  isLocal?: boolean;
+  message?: string;
   timestamp: string;
   phases: {
     [key: string]: {
       name: string;
       score: number;
       maxScore: number;
-      status: "safe" | "warning" | "danger";
+      status: "safe" | "warning" | "danger" | "skipped" | "local";
       error?: string;
-      findings?: string[];
+      findings?: unknown[];
+      hitCount?: number;
       details?: unknown;
       evidence?: unknown;
       reason?: string;
@@ -64,6 +69,13 @@ interface ScanResponseFull {
   overallStatus: OverallStatus; 
 }
 
+interface ScanHistoryEntry {
+  id: string;
+  url: string;
+  totalScore: number;
+  response: ScanResponseFull;
+}
+
 const SCAN_PHASES = [
   { key: "virusTotal", name: "VirusTotal Analysis", description: "URL reputation analysis", maxScore: 25 },
   { key: "abuseIPDB", name: "AbuseIPDB Check", description: "IP threat intelligence", maxScore: 15 },
@@ -72,10 +84,49 @@ const SCAN_PHASES = [
   { key: "content", name: "Content Analysis", description: "Phishing indicator scan", maxScore: 15 },
   { key: "redirects", name: "Redirect Analysis", description: "Redirect chain inspection", maxScore: 10 },
   { key: "securityHeaders", name: "Security Headers", description: "Header configuration check", maxScore: 10 },
-  { key: "whois", name: "WHOIS Lookup", description: "Domain registration intelligence", maxScore: 10 },
-
+  { key: "rdap", name: "RDAP Registry Lookup", description: "Domain registration intelligence", maxScore: 10 },
+  { key: "feedReputation", name: "Feed Threat Intelligence", description: "Threat feed & IP check", maxScore: 25 },
+  { key: "mlClassification", name: "Lexical ML Classifier", description: "URL lexical classification", maxScore: 10 },
   { key: "heuristics", name: "Heuristic Rules", description: "Behavioral & structural analysis", maxScore: 25 },
 ];
+
+function getPhaseFindingsWithFallback(phase: {
+  name?: string;
+  score?: number;
+  maxScore?: number;
+  status?: string;
+  findings?: unknown[];
+}): unknown[] {
+  const rawFindings = Array.isArray(phase.findings) ? [...phase.findings] : [];
+
+  if (phase.status === "skipped") {
+    if (rawFindings.length === 0) {
+      return [`ℹ ${phase.name || "Check"} skipped — excluded from total score calculation`];
+    }
+    return rawFindings;
+  }
+
+  const hasDeduction =
+    typeof phase.score === "number" &&
+    typeof phase.maxScore === "number" &&
+    phase.score < phase.maxScore;
+
+  if (hasDeduction) {
+    const hasNegativeFinding = rawFindings.some((f: any) => {
+      if (f && typeof f === "object") return true;
+      if (typeof f === "string") return /^[✗⚠]/.test(f) || !f.startsWith("✓");
+      return false;
+    });
+    if (!hasNegativeFinding) {
+      const lost = (phase.maxScore as number) - (phase.score as number);
+      rawFindings.push(`⚠ ${lost} points deducted — inspect rule breakdown`);
+    }
+  } else if (rawFindings.length === 0) {
+    rawFindings.push(`✓ ${phase.name || "Check"} passed with full score`);
+  }
+
+  return rawFindings;
+}
 
 
 // // Default to localhost, but can be configured
@@ -91,6 +142,10 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
   const [error, setError] = useState<string | null>(null);
   const [backendConnected, setBackendConnected] = useState<boolean | null>(null);
   const [fullScanResponse, setFullScanResponse] = useState<ScanResponseFull | null>(null);
+  const [scannedUrl, setScannedUrl] = useState<string>("");
+  const [scanHistory, setScanHistory] = useState<ScanHistoryEntry[]>([]);
+  const [expandedHistoryIds, setExpandedHistoryIds] = useState<Record<string, boolean>>({});
+  const [localNotice, setLocalNotice] = useState<string | null>(null);
 
   const getOverallStatus = (score: number): "scanning" | "safe" | "warning" | "danger" => {
     if (scanning) return "scanning";
@@ -115,15 +170,36 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
   };
 
   const performRealScan = async () => {
-    onScanComplete(null);
-    if (!url) return;
+    const targetUrl = url.trim();
+    if (!targetUrl) return;
 
+    if (
+      fullScanResponse &&
+      fullScanResponse.overallStatus !== "invalid" &&
+      fullScanResponse.overallStatus !== "local"
+    ) {
+      const archivedId = `${fullScanResponse.timestamp || Date.now()}-${scanHistory.length}`;
+      setScanHistory((prev) => [
+        {
+          id: archivedId,
+          url: scannedUrl || fullScanResponse.url,
+          totalScore,
+          response: fullScanResponse,
+        },
+        ...prev,
+      ]);
+    }
+
+    onScanComplete(null);
     setScanning(true);
     setScanComplete(false);
     setResults([]);
     setCurrentPhase(-1);
     setTotalScore(0);
+    setScannedUrl(targetUrl);
+    setFullScanResponse(null);
     setError(null);
+    setLocalNotice(null);
 
     // Check backend connection first
     const isConnected = await checkBackendHealth();
@@ -149,9 +225,21 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ url }),
+        body: JSON.stringify({ url: targetUrl }),
       }).then(async (res) => {
         const data = await res.json();
+
+        if (data.overallStatus === "local") {
+            setLocalNotice(
+              data.message ||
+              data.phases?.preflight?.reason ||
+              "Local / Private Network URL — external threat checks skipped"
+            );
+            setTotalScore(100);
+            setScanComplete(true);
+            setFullScanResponse(data as ScanResponseFull);
+            return null;
+          }
 
         if (data.overallStatus === "invalid") {
             setError(
@@ -205,6 +293,7 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
         }
 
         const status: PhaseStatus = 
+          phaseResult.status === "skipped" ? "skipped" :
           phaseResult.status === "danger" ? "failed" :
           phaseResult.status === "warning" ? "warning" : "passed";
 
@@ -231,7 +320,14 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
         (f: any) => f.category === "suspicious"
       ).length;
 
-      const heuristicHits = Array.isArray(scanResponse.phases.heuristics?.findings) ? scanResponse.phases.heuristics!.findings.length : 0;
+      const heuristicHits =
+        typeof scanResponse.phases.heuristics?.hitCount === "number"
+          ? scanResponse.phases.heuristics.hitCount
+          : Array.isArray(scanResponse.phases.heuristics?.findings)
+          ? (scanResponse.phases.heuristics!.findings as any[]).filter(
+              (f: any) => typeof f === "object" || (typeof f === "string" && !f.startsWith("✓"))
+            ).length
+          : 0;
 
 
       const metrics: ScanMetrics = {
@@ -245,14 +341,14 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
             : "safe",
 
         phases: [
-          { name: "VirusTotal", score: scanResponse.phases.virusTotal?.score ?? 0, max: 25 },
-          { name: "AbuseIPDB", score: scanResponse.phases.abuseIPDB?.score ?? 0, max: 15 },
-          { name: "SSL", score: scanResponse.phases.ssl?.score ?? 0, max: 15 },
-          { name: "Domain", score: scanResponse.phases.domainAge?.score ?? 0, max: 10 },
-          { name: "Content", score: scanResponse.phases.content?.score ?? 0, max: 15 },
-          { name: "Redirects", score: scanResponse.phases.redirects?.score ?? 0, max: 10 },
-          { name: "Headers", score: scanResponse.phases.securityHeaders?.score ?? 0, max: 10 },
-          { name: "Heuristics", score: scanResponse.phases.heuristics?.score ?? 0, max: 25 }
+          { name: "VirusTotal", score: scanResponse.phases.virusTotal?.score ?? 0, max: 25, skipped: scanResponse.phases.virusTotal?.status === "skipped" },
+          { name: "AbuseIPDB", score: scanResponse.phases.abuseIPDB?.score ?? 0, max: 15, skipped: scanResponse.phases.abuseIPDB?.status === "skipped" },
+          { name: "SSL", score: scanResponse.phases.ssl?.score ?? 0, max: 15, skipped: scanResponse.phases.ssl?.status === "skipped" },
+          { name: "Domain", score: scanResponse.phases.domainAge?.score ?? 0, max: 10, skipped: scanResponse.phases.domainAge?.status === "skipped" },
+          { name: "Content", score: scanResponse.phases.content?.score ?? 0, max: 15, skipped: scanResponse.phases.content?.status === "skipped" },
+          { name: "Redirects", score: scanResponse.phases.redirects?.score ?? 0, max: 10, skipped: scanResponse.phases.redirects?.status === "skipped" },
+          { name: "Headers", score: scanResponse.phases.securityHeaders?.score ?? 0, max: 10, skipped: scanResponse.phases.securityHeaders?.status === "skipped" },
+          { name: "Heuristics", score: scanResponse.phases.heuristics?.score ?? 0, max: 25, skipped: scanResponse.phases.heuristics?.status === "skipped" }
         ],
 
         heuristics: {
@@ -287,15 +383,11 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
     }
   };
 
-  const resetScan = () => {
-    setUrl("");
-    setScanning(false);
-    setScanComplete(false);
-    setResults([]);
-    setCurrentPhase(-1);
-    setTotalScore(0);
-    setError(null);
-    onScanComplete(null);
+  const toggleHistoryItem = (id: string) => {
+    setExpandedHistoryIds((prev) => ({
+      ...prev,
+      [id]: !prev[id],
+    }));
   };
 
   const getPhaseStatus = (index: number): PhaseStatus => {
@@ -337,7 +429,13 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.5 }}
       >
-        <div className="flex flex-col sm:flex-row gap-4">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            performRealScan();
+          }}
+          className="flex flex-col sm:flex-row gap-4"
+        >
           <div className="relative flex-1">
             <Input
               variant="url"
@@ -346,43 +444,41 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
               value={url}
               onChange={(e) => setUrl(e.target.value)}
               disabled={scanning}
-              className="pr-12"
+              className="pr-16"
             />
-            <ExternalLink className="absolute right-4 top-1/2 -translate-y-1/2 w-5 h-5 text-muted-foreground" />
+            {url && !scanning && (
+              <button
+                type="button"
+                onClick={() => setUrl("")}
+                aria-label="Clear URL"
+                className="absolute right-11 top-1/2 -translate-y-1/2 p-1 text-muted-foreground hover:text-foreground transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+            <ExternalLink className="absolute right-4 top-1/2 -translate-y-1/2 w-5 h-5 text-muted-foreground pointer-events-none" />
           </div>
           
-          {!scanComplete ? (
-            <Button
-              variant="hero"
-              size="xl"
-              onClick={performRealScan}
-              disabled={!url || scanning}
-              className="min-w-[160px]"
-            >
-              {scanning ? (
-                <>
-                  <div className="w-5 h-5 border-2 border-current border-t-transparent rounded-full animate-spin" />
-                  Scanning...
-                </>
-              ) : (
-                <>
-                  <Search className="w-5 h-5" />
-                  Scan URL
-                </>
-              )}
-            </Button>
-          ) : (
-            <Button
-              variant="outline"
-              size="xl"
-              onClick={resetScan}
-              className="min-w-[160px]"
-            >
-              <RotateCcw className="w-5 h-5" />
-              New Scan
-            </Button>
-          )}
-        </div>
+          <Button
+            type="submit"
+            variant="hero"
+            size="xl"
+            disabled={!url.trim() || scanning}
+            className="min-w-[160px]"
+          >
+            {scanning ? (
+              <>
+                <div className="w-5 h-5 border-2 border-current border-t-transparent rounded-full animate-spin" />
+                Scanning...
+              </>
+            ) : (
+              <>
+                <Search className="w-5 h-5" />
+                Scan URL
+              </>
+            )}
+          </Button>
+        </form>
       </motion.div>
 
       {/* Error Display */}
@@ -402,9 +498,29 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
         )}
       </AnimatePresence>
 
+      {/* Local / Private Network Notice */}
+      <AnimatePresence>
+        {localNotice && (
+          <motion.div
+            initial={{ opacity: 0, y: -10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -10 }}
+            className="glass-card p-6 mb-8 border-primary/40 bg-primary/10"
+          >
+            <div className="flex items-start gap-3">
+              <AlertCircle className="w-5 h-5 text-primary mt-0.5" />
+              <div>
+                <h4 className="font-semibold text-primary">Local / Private Network URL</h4>
+                <p className="text-sm text-muted-foreground mt-1">{localNotice}</p>
+              </div>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* Results Section */}
       <AnimatePresence>
-        {!error && (scanning || scanComplete) && fullScanResponse?.overallStatus !== "invalid" && (
+        {!error && !localNotice && (scanning || scanComplete) && fullScanResponse?.overallStatus !== "invalid" && fullScanResponse?.overallStatus !== "local" && (
           <motion.div
             initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}
@@ -433,8 +549,13 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
                   className="mt-6 text-center"
                 >
                   <p className="text-sm text-muted-foreground font-mono break-all">
-                    {url}
+                    {scannedUrl || fullScanResponse?.url || url}
                   </p>
+                  {fullScanResponse?.redirected && fullScanResponse?.finalUrl && (
+                    <p className="text-xs text-primary font-mono break-all mt-1">
+                      Final destination: {fullScanResponse.finalUrl}
+                    </p>
+                  )}
                 </motion.div>
               )}
             </div>
@@ -467,11 +588,13 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
                             phaseResult.status === 'passed' ? 'bg-safe/20 text-safe' :
                             phaseResult.status === 'warning' ? 'bg-warning/20 text-warning' :
                             phaseResult.status === 'failed' ? 'bg-destructive/20 text-destructive' :
+                            phaseResult.status === 'skipped' ? 'bg-muted/30 text-muted-foreground' :
                             'bg-primary/20 text-primary'
                           }`}>
                             {phaseResult.status === 'passed' ? '✓ Pass' :
                              phaseResult.status === 'failed' ? '✗ Fail' :
-                             phaseResult.status === 'warning' ? '⚠ Warn' : '→ Run'}
+                             phaseResult.status === 'warning' ? '⚠ Warn' :
+                             phaseResult.status === 'skipped' ? 'ℹ Skip' : '→ Run'}
                           </div>
                         )}
                       </div>
@@ -481,7 +604,9 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
                         <div className="mb-2">
                           <div className="flex justify-between items-center mb-1">
                             <span className="text-xs font-mono text-muted-foreground">
-                              {phaseResult.score}/{phaseResult.maxScore}
+                              {phaseResult.status === 'skipped'
+                                ? 'Skipped'
+                                : `${phaseResult.score}/${phaseResult.maxScore}`}
                             </span>
                           </div>
                           <div className="w-full h-1.5 bg-background rounded-full overflow-hidden">
@@ -489,10 +614,11 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
                               className={`h-full ${
                                 phaseResult.status === 'passed' ? 'bg-safe' :
                                 phaseResult.status === 'failed' ? 'bg-destructive' :
+                                phaseResult.status === 'skipped' ? 'bg-muted-foreground/40' :
                                 'bg-warning'
                               }`}
                               initial={{ width: 0 }}
-                              animate={{ width: `${(phaseResult.score / phaseResult.maxScore) * 100}%` }}
+                              animate={{ width: `${phaseResult.status === 'skipped' ? 0 : (phaseResult.score / phaseResult.maxScore) * 100}%` }}
                               transition={{ duration: 0.6, ease: 'easeOut' }}
                             />
                           </div>
@@ -518,7 +644,7 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
 
       {/* Detailed Results Section */}
       <AnimatePresence>
-        {scanComplete && fullScanResponse && fullScanResponse.overallStatus !== "invalid" && (
+        {scanComplete && fullScanResponse && fullScanResponse.overallStatus !== "invalid" && fullScanResponse.overallStatus !== "local" && (
           <motion.div
             initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}
@@ -530,7 +656,9 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
             {/* Phase Details */}
             <div className="space-y-4">
               {Object.entries(fullScanResponse.phases).map(
-                ([key, phase]: [string, any]) => (
+                ([key, phase]: [string, any]) => {
+                  const normalizedFindings = getPhaseFindingsWithFallback(phase);
+                  return (
                 <motion.div
                   key={key}
                   initial={{ opacity: 0, y: 10 }}
@@ -539,6 +667,7 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
                   className={`border rounded-lg p-4 ${
                     phase.status === 'safe' ? 'border-safe/30 bg-safe/5' :
                     phase.status === 'warning' ? 'border-warning/30 bg-warning/5' :
+                    phase.status === 'skipped' ? 'border-border/50 bg-muted/10' :
                     'border-destructive/30 bg-destructive/5'
                   }`}
                 >
@@ -547,6 +676,7 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
                       <div className={`w-2 h-2 rounded-full ${
                         phase.status === 'safe' ? 'bg-safe' :
                         phase.status === 'warning' ? 'bg-warning' :
+                        phase.status === 'skipped' ? 'bg-muted-foreground' :
                         'bg-destructive'
                       }`} />
                       <h4 className="font-semibold">{phase.name}</h4>
@@ -554,58 +684,67 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
                     <span className={`text-sm font-mono ${
                       phase.status === 'safe' ? 'text-safe' :
                       phase.status === 'warning' ? 'text-warning' :
+                      phase.status === 'skipped' ? 'text-muted-foreground' :
                       'text-destructive'
                     }`}>
-                      {phase.score}/{phase.maxScore}
+                      {phase.status === 'skipped' ? 'Skipped' : `${phase.score}/${phase.maxScore}`}
                     </span>
                   </div>
                 
-        {/* Phase Findings */}
-        {Array.isArray(phase.findings) && phase.findings.length > 0 && (
-          <div>
-            <p className="font-semibold text-foreground mb-1">Findings:</p>
-            <ul className="space-y-1 text-sm">
-              {phase.findings.map((finding: any, idx: number) => {
-                // CASE 1: Plain text finding
-                if (typeof finding === 'string') {
-                  return (
-                    <li key={idx} className="list-disc list-inside">
-                      {finding}
-                    </li>
+        {/* Phase Findings — always rendered */}
+        <div>
+          <p className="font-semibold text-foreground mb-1">Findings:</p>
+          <ul className="space-y-1 text-sm">
+            {normalizedFindings.map((finding: any, idx: number) => {
+              if (typeof finding === 'string') {
+                const colorClass = finding.startsWith('✓')
+                  ? 'text-safe'
+                  : finding.startsWith('✗')
+                  ? 'text-destructive'
+                  : finding.startsWith('⚠')
+                  ? 'text-warning'
+                  : 'text-muted-foreground';
+                return (
+                  <li key={idx} className={colorClass}>
+                    {finding}
+                  </li>
+                );
+              }
+              if (finding && finding.vendor && finding.category) {
+                return (
+                  <li
+                    key={idx}
+                    className="font-mono text-destructive"
+                  >
+                    ✗ {finding.vendor}:{' '}
+                    {finding.result || 'Detected'}
+                  </li>
+                );
+              }
+              const impact = typeof finding?.scoreImpact === 'number' ? finding.scoreImpact : null;
+              const prefix = impact !== null && impact >= 7 ? '✗' : '⚠';
+              const impactSuffix = impact !== null ? ` (-${impact} pt${impact === 1 ? '' : 's'})` : '';
+              return (
+                <li
+                  key={idx}
+                  className={`text-sm font-medium ${prefix === '✗' ? 'text-destructive' : 'text-warning'}`}
+                >
+                  {prefix}{' '}
+                  <span className="capitalize">
+                    {finding?.category || 'rule'}
+                  </span>
+                  {": "}
+                  {finding?.description || finding?.id || 'Rule triggered'}
+                  {impactSuffix}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+            </motion.div>
                   );
                 }
-                if (finding.vendor && finding.category) {
-                            return (
-                              <li
-                                key={idx}
-                                className="font-mono text-destructive"
-                              >
-                                ✗ {finding.vendor}:{' '}
-                                {finding.result || 'Detected'}
-                              </li>
-                            );
-                          }
-                          return (
-                            <li
-                              key={idx}
-                              className="text-sm font-medium"
-                            >
-                              <span className="capitalize text-primary">
-                                {finding.category}
-                              </span>
-                              {": "}
-                              {finding.description}
-                            </li>
-                          );
-
-                        }
-                      )}
-                    </ul>
-                  </div>
-                )}
-            </motion.div>
-          )
-        )}
+              )}
       </div>
 
       {/* Overall Recommendation (OUTSIDE map) */}
@@ -634,6 +773,95 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
     </motion.div>
   )}
 </AnimatePresence>
+
+      {/* Previous Session Scans */}
+      {scanHistory.length > 0 && (
+        <div className="mt-8 space-y-4">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-2">
+              <History className="w-4 h-4" />
+              Previous Scans ({scanHistory.length})
+            </h3>
+            <button
+              type="button"
+              onClick={() => setScanHistory([])}
+              className="text-xs text-muted-foreground hover:text-foreground transition-colors"
+            >
+              Clear history
+            </button>
+          </div>
+          {scanHistory.map((entry) => {
+            const isExpanded = Boolean(expandedHistoryIds[entry.id]);
+            const verdictColor =
+              entry.response.overallStatus === "safe"
+                ? "text-safe bg-safe/15 border-safe/30"
+                : entry.response.overallStatus === "warning"
+                ? "text-warning bg-warning/15 border-warning/30"
+                : "text-destructive bg-destructive/15 border-destructive/30";
+
+            return (
+              <div key={entry.id} className="glass-card p-4 border border-border/40">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-mono break-all text-foreground">{entry.url}</p>
+                    {entry.response.redirected && entry.response.finalUrl && (
+                      <p className="text-xs font-mono text-primary break-all mt-0.5">
+                        Final destination: {entry.response.finalUrl}
+                      </p>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-3 shrink-0">
+                    <span className={`text-xs font-semibold px-2.5 py-1 rounded border ${verdictColor}`}>
+                      {entry.totalScore}/100 • {entry.response.overallStatus.toUpperCase()}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => toggleHistoryItem(entry.id)}
+                      className="text-xs text-muted-foreground hover:text-foreground flex items-center gap-1"
+                    >
+                      {isExpanded ? (
+                        <>
+                          Hide <ChevronUp className="w-4 h-4" />
+                        </>
+                      ) : (
+                        <>
+                          Details <ChevronDown className="w-4 h-4" />
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {isExpanded && (
+                  <div className="mt-4 pt-4 border-t border-border/40 grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                    {Object.entries(entry.response.phases).map(([pKey, pVal]: [string, any]) => (
+                      <div
+                        key={pKey}
+                        className="flex items-center justify-between px-3 py-2 rounded bg-background/40 border border-border/30"
+                      >
+                        <span className="font-medium text-foreground">{pVal.name || pKey}</span>
+                        <span
+                          className={`font-mono ${
+                            pVal.status === "safe"
+                              ? "text-safe"
+                              : pVal.status === "warning"
+                              ? "text-warning"
+                              : pVal.status === "skipped"
+                              ? "text-muted-foreground"
+                              : "text-destructive"
+                          }`}
+                        >
+                          {pVal.status === "skipped" ? "Skipped" : `${pVal.score}/${pVal.maxScore}`}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

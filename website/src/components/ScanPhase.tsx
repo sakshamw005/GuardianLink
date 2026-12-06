@@ -1,7 +1,7 @@
 import { cn } from "@/lib/utils";
-import { Check, Loader2, AlertTriangle, XCircle, Circle } from "lucide-react";
+import { Check, Loader2, AlertTriangle, XCircle, Circle, MinusCircle } from "lucide-react";
 
-export type PhaseStatus = "pending" | "running" | "passed" | "warning" | "failed";
+export type PhaseStatus = "pending" | "running" | "passed" | "warning" | "failed" | "skipped";
 
 interface ScanPhaseProps {
   name: string;
@@ -19,6 +19,7 @@ export function ScanPhase({ name, description, status, score, maxScore, delay = 
     passed: Check,
     warning: AlertTriangle,
     failed: XCircle,
+    skipped: MinusCircle,
   };
 
   const statusColors = {
@@ -27,6 +28,7 @@ export function ScanPhase({ name, description, status, score, maxScore, delay = 
     passed: "text-safe border-safe",
     warning: "text-warning border-warning",
     failed: "text-destructive border-destructive",
+    skipped: "text-muted-foreground border-border/60",
   };
 
   const Icon = statusIcons[status];
@@ -56,7 +58,11 @@ export function ScanPhase({ name, description, status, score, maxScore, delay = 
         <p className="text-sm text-muted-foreground truncate">{description}</p>
       </div>
       
-      {score !== undefined && maxScore !== undefined && (
+      {status === "skipped" ? (
+        <div className="text-right font-mono">
+          <span className="text-sm text-muted-foreground">Skipped</span>
+        </div>
+      ) : score !== undefined && maxScore !== undefined && (
         <div className="text-right font-mono">
           <span className={cn(
             "text-lg font-bold",

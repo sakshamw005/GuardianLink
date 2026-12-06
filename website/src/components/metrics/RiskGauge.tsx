@@ -15,16 +15,18 @@ export function RiskGauge({
   score: number;
   verdict: Verdict;
 }) {
+  const safeScore = Math.max(0, Math.min(100, score));
+  const riskPct = 100 - safeScore;
   const data = [
-    { value: score },
-    { value: 100 - score }
+    { value: safeScore },
+    { value: riskPct }
   ];
 
   return (
     <div className="glass-card p-6 flex flex-col items-center justify-center">
       {/* Title */}
       <h4 className="text-sm text-muted-foreground mb-2">
-        Overall Risk
+        Safety Score
       </h4>
 
       {/* Gauge */}
@@ -37,7 +39,7 @@ export function RiskGauge({
             innerRadius={60}
             outerRadius={82}
             cx="50%"
-            cy="72%"   // ⬅️ slightly lower than before
+            cy="72%"
             dataKey="value"
             stroke="none"
           >
@@ -50,7 +52,7 @@ export function RiskGauge({
       {/* Score */}
       <div className="-mt-6 text-center">
         <div className="text-3xl font-bold">
-          {score}%
+          {safeScore} / 100
         </div>
 
         <div
@@ -58,14 +60,14 @@ export function RiskGauge({
           style={{ color: COLORS[verdict] }}
         >
           {verdict === "danger"
-            ? "High Risk"
+            ? `High Risk (${riskPct}% risk)`
             : verdict === "warning"
-            ? "Moderate Risk"
-            : "Low Risk"}
+            ? `Moderate Risk (${riskPct}% risk)`
+            : `Low Risk (${riskPct}% risk)`}
         </div>
 
         <div className="text-xs text-muted-foreground mt-1">
-          Score out of 100
+          Normalized active checks ({safeScore}% safe)
         </div>
       </div>
     </div>

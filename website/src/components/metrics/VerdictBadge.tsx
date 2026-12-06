@@ -6,6 +6,12 @@ const VERDICT_COLORS: Record<Verdict, string> = {
   danger: "#ef4444"
 };
 
+const VERDICT_LABELS: Record<Verdict, string> = {
+  safe: "SAFE",
+  warning: "CAUTION",
+  danger: "DANGER"
+};
+
 export function VerdictBadge({
   verdict
 }: {
@@ -24,7 +30,7 @@ export function VerdictBadge({
           color: VERDICT_COLORS[verdict]
         }}
       >
-        {verdict.toUpperCase()}
+        {VERDICT_LABELS[verdict]}
       </span>
 
       <p className="text-xs text-muted-foreground mt-3 text-center">

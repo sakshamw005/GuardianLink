@@ -12,6 +12,7 @@ interface PhaseMetric {
   name: string;
   score: number;
   max: number;
+  skipped?: boolean;
 }
 
 export function PhaseRiskHistogram({
@@ -19,21 +20,23 @@ export function PhaseRiskHistogram({
 }: {
   phases: PhaseMetric[];
 }) {
-  const data = phases.map(p => {
-    const percent = Math.round((p.score / p.max) * 100);
-    const risk = 100 - percent;
+  const data = phases
+    .filter(p => !p.skipped && p.max > 0)
+    .map(p => {
+      const percent = Math.round((p.score / p.max) * 100);
+      const risk = Math.max(0, 100 - percent);
 
-    return {
-      name: p.name,
-      risk,
-      color:
-        risk > 60
-          ? "#ef4444"
-          : risk > 30
-          ? "#f59e0b"
-          : "#22c55e"
-    };
-  });
+      return {
+        name: p.name,
+        risk,
+        color:
+          risk > 60
+            ? "#ef4444"
+            : risk > 30
+            ? "#f59e0b"
+            : "#22c55e"
+      };
+    });
 
   return (
     <div className="glass-card p-6">

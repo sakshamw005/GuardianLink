@@ -21,7 +21,7 @@ export function RiskScore({ score, status }: RiskScoreProps) {
     warning: {
       color: "text-warning",
       bgColor: "from-warning/20 to-transparent",
-      label: "Warning",
+      label: "Caution",
     },
     danger: {
       color: "text-destructive",
@@ -44,7 +44,6 @@ export function RiskScore({ score, status }: RiskScoreProps) {
       
       {/* SVG Circle */}
       <svg className="w-48 h-48 transform -rotate-90" viewBox="0 0 200 200">
-        {/* Background circle */}
         <circle
           cx="100"
           cy="100"
@@ -54,8 +53,6 @@ export function RiskScore({ score, status }: RiskScoreProps) {
           fill="none"
           className="text-border"
         />
-        
-        {/* Progress circle */}
         <motion.circle
           cx="100"
           cy="100"
@@ -82,7 +79,7 @@ export function RiskScore({ score, status }: RiskScoreProps) {
           {score}
         </motion.span>
         <span className="text-muted-foreground text-sm uppercase tracking-wider">
-          Risk Score
+          Safety Score
         </span>
       </div>
       

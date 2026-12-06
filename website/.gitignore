@@ -60,3 +60,11 @@ coverage/
 # Temporary files
 tmp/
 temp/
+node_modules/
+.env
+.env.*
+!.env.example
+dist/
+*.sqlite
+*.db
+*.csv

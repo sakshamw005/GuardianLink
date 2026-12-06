@@ -87,7 +87,7 @@ function addRule(rule) {
   db.prepare(`
     INSERT OR IGNORE INTO rules
     (id, type, selector, value, source, confidence, expires_at, evidence, enabled)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     rule.id,
     rule.type,

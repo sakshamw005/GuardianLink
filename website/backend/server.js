@@ -1,4 +1,5 @@
-require('dotenv').config();
+const path = require('path');
+require('dotenv').config({ path: path.join(__dirname, '.env') });
 const express = require('express');
 const cors = require('cors');
 const fetch = require('node-fetch');
@@ -13,48 +14,49 @@ const PORT = process.env.PORT || 3001;
 const { applyHeuristicDecay } = require('./lib/heuristicDecay');
 const { getCachedScan, upsertScan , canonicalizeUrl } = require('./lib/urlCache');
 
-async function checkURLReachability(inputUrl) {
+// Layered Security Imports
+const feedManager = require('./lib/feeds/feedManager');
+const { checkFeedIntelligence } = require('./lib/intelligence/feedLookup');
+const { rdapLookup } = require('./lib/rdap/rdapLookup');
+const { classifyUrl, loadModel, isModelAvailable } = require('./lib/ml/mlEvaluator');
+const { analyzeContent } = require('./lib/contentAnalyzer');
+const { extractApexDomain } = require('./lib/domainUtils');
+const { checkLocalOrPrivateTarget, preflightResolve } = require('./lib/preflight');
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 3000;
+
+async function fetchWithTimeout(resource, options = {}, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
-
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const normalizedUrl = inputUrl.startsWith("http")
-      ? inputUrl
-      : `https://${inputUrl}`;
-
-    const res = await fetch(normalizedUrl, {
-      method: "HEAD",
-      redirect: "follow",
-      signal: controller.signal,
-      headers: {
-        "User-Agent": "Mozilla/5.0 (GuardianLink/1.0)"
-      }
+    const response = await fetch(resource, {
+      ...options,
+      signal: controller.signal
     });
-    
-
-    clearTimeout(timer);
-
-    if (
-      (res.status >= 200 && res.status < 400) ||
-      res.status === 401 ||
-      res.status === 403
-    ) {
-      return { exists: true, status: res.status, finalUrl: res.url };
-    }
-
-    if (res.status === 404 || res.status === 410) {
-      return { exists: false, status: res.status };
-    }
-
-    return { exists: true, status: res.status };
-
+    return { response, cleanup: () => clearTimeout(timer) };
   } catch (err) {
     clearTimeout(timer);
-    return {
-      exists: false,
-      status: err.name === "AbortError" ? "TIMEOUT" : "NETWORK_ERROR"
-    };
+    throw err;
   }
+}
+
+async function dnsLookupWithTimeout(hostname, timeoutMs = 2000) {
+  const dns = require('dns').promises;
+  let timer;
+  try {
+    return await Promise.race([
+      dns.lookup(hostname),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('DNS lookup timeout')), timeoutMs);
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function checkURLReachability(inputUrl) {
+  return preflightResolve(inputUrl, { timeoutMs: 5000 });
 }
 
 
@@ -163,87 +165,124 @@ function verifyExtensionToken(req, res, next) {
 // ========== SCANNING ENDPOINTS ==========
 
 // VirusTotal URL scan
-async function scanWithVirusTotal(url) {
-  const apiKey = process.env.VIRUSTOTAL_API_KEY;
+async function scanWithVirusTotal(url, options = {}) {
+  const apiKey = options.apiKey ?? process.env.VIRUSTOTAL_API_KEY;
+  const fetchImpl = options.fetchImpl || null;
   
   if (!apiKey) {
     console.warn('⚠️ VirusTotal API key not configured');
-    return { 
-      error: 'API key not configured', 
-      score: 0, 
+    return {
+      error: 'API key not configured',
+      score: 0,
       maxScore: 25,
-      status: 'warning',
-      available: false 
+      status: 'skipped',
+      available: false,
+      findings: ['ℹ VirusTotal API key not configured — excluded from total score calculation']
     };
   }
   
+  const deadline = Date.now() + DEFAULT_REQUEST_TIMEOUT_MS;
+
   try {
-    // First, submit the URL for scanning
-    const submitResponse = await fetch('https://www.virustotal.com/api/v3/urls', {
-      method: 'POST',
-      headers: {
-        'x-apikey': apiKey,
-        'Content-Type': 'application/x-www-form-urlencoded'
-      },
-      body: `url=${encodeURIComponent(url)}`
-    });
-    
-    const submitData = await submitResponse.json();
-    
-    // Check for API key errors
-    if (submitData.error) {
-      const errorMsg = submitData.error.message || JSON.stringify(submitData.error);
+    const normalizedVtUrl = url.startsWith('http') ? url : `https://${url}`;
+    const urlId = Buffer.from(normalizedVtUrl).toString('base64url');
+
+    const doFetchJson = async (targetUrl, fetchOpts, timeoutMs) => {
+      if (fetchImpl) {
+        const res = await fetchImpl(targetUrl, fetchOpts);
+        const data = await res.json().catch(() => null);
+        return { res, data };
+      }
+      const { response: res, cleanup } = await fetchWithTimeout(targetUrl, fetchOpts, timeoutMs);
+      try {
+        const data = await res.json().catch(() => null);
+        return { res, data };
+      } finally {
+        cleanup();
+      }
+    };
+
+    // Fast path: check existing VirusTotal URL report in a single GET
+    let attributes = null;
+    let domainFallbackUsed = false;
+    const apexDomain = extractApexDomain(normalizedVtUrl).apexDomain;
+
+    const { res: reportRes, data: reportData } = await doFetchJson(
+      `https://www.virustotal.com/api/v3/urls/${urlId}`,
+      { headers: { 'x-apikey': apiKey } },
+      DEFAULT_REQUEST_TIMEOUT_MS
+    );
+
+    if (reportData?.error && reportRes.status !== 404) {
+      const errorMsg = reportData.error.message || JSON.stringify(reportData.error);
       if (errorMsg.includes('API key') || errorMsg.includes('Invalid') || errorMsg.includes('Unauthorized')) {
         console.error('❌ VirusTotal API key error:', errorMsg);
-        return { 
-          error: 'Invalid or expired API key', 
-          score: 0, 
+        return {
+          error: 'Invalid or expired API key',
+          score: 0,
           maxScore: 25,
-          status: 'warning',
-          available: false 
+          status: 'skipped',
+          available: false,
+          findings: ['ℹ VirusTotal API key invalid or expired — excluded from total score calculation']
         };
       }
-      console.error('VirusTotal submit error:', submitData.error);
-      return { error: submitData.error.message, score: 0, maxScore: 25 };
-    }
-    
-    // Get the analysis ID
-    const analysisId = submitData.data?.id;
-    
-    if (!analysisId) {
-      return { error: 'No analysis ID returned', score: 0, maxScore: 25 };
-    }
-    
-    let analysisData;
-    let attempts = 0;
-
-    while (true) {
-      const res = await fetch(
-        `https://www.virustotal.com/api/v3/analyses/${analysisId}`,
-        { headers: { 'x-apikey': apiKey } }
-      );
-
-      analysisData = await res.json();
-      const status = analysisData?.data?.attributes?.status;
-
-      if (status === 'completed') break;
-
-      await new Promise(r => setTimeout(r, 3000));
-      attempts++;
-    }
-
-    if (!analysisData || analysisData.data?.attributes?.status !== 'completed') {
       return {
-        error: 'VirusTotal analysis timeout',
+        error: errorMsg,
         score: 0,
         maxScore: 25,
-        status: 'danger'
+        status: 'skipped',
+        available: false,
+        findings: [`ℹ VirusTotal lookup unavailable (${errorMsg}) — excluded from total score`]
       };
     }
-    
-    const attributes = analysisData.data?.attributes || {};
-    const stats = attributes.stats || {};
-    const results = attributes.results || {};
+
+    if (reportRes.ok && reportData?.data?.attributes?.last_analysis_stats) {
+      attributes = reportData.data.attributes;
+    } else if (apexDomain) {
+      // Unindexed parameterized URL (404): fall back immediately to domain reputation
+      // Fire-and-forget URL submission so VirusTotal indexes this URL asynchronously
+      if (!fetchImpl) {
+        fetchWithTimeout(
+          'https://www.virustotal.com/api/v3/urls',
+          {
+            method: 'POST',
+            headers: {
+              'x-apikey': apiKey,
+              'Content-Type': 'application/x-www-form-urlencoded'
+            },
+            body: `url=${encodeURIComponent(normalizedVtUrl)}`
+          },
+          2000
+        )
+          .then(({ cleanup }) => cleanup())
+          .catch(() => {});
+      }
+
+      const remaining = Math.max(800, deadline - Date.now());
+      const { res: domRes, data: domData } = await doFetchJson(
+        `https://www.virustotal.com/api/v3/domains/${encodeURIComponent(apexDomain)}`,
+        { headers: { 'x-apikey': apiKey } },
+        remaining
+      );
+      if (domRes.ok && domData?.data?.attributes?.last_analysis_stats) {
+        attributes = domData.data.attributes;
+        domainFallbackUsed = true;
+      }
+    }
+
+    if (!attributes) {
+      return {
+        error: 'VirusTotal report unavailable',
+        score: 0,
+        maxScore: 25,
+        status: 'skipped',
+        available: false,
+        findings: ['ℹ VirusTotal URL & domain report unavailable — excluded from total score calculation']
+      };
+    }
+
+    const stats = attributes.last_analysis_stats || attributes.stats || {};
+    const results = attributes.last_analysis_results || attributes.results || {};
     const MALWARE_KEYWORDS = [
       'trojan',
       'malware',
@@ -281,53 +320,105 @@ async function scanWithVirusTotal(url) {
     const harmless = stats.harmless || 0;
     const undetected = stats.undetected || 0;
     const total = malicious + suspicious + harmless + undetected;
+    const totalLabel = total > 0 ? String(total) : '90+';
 
-    const isMaliciousByAnyAV = maliciousFindings.length > 0;
+    const maliciousVendors = maliciousFindings.filter(
+      f => f.category === 'malicious' || MALWARE_KEYWORDS.some(k => (f.result || '').toLowerCase().includes(k))
+    );
+    const maliciousCount = Math.max(malicious, maliciousVendors.length);
 
     /* =========================
-      MALICIOUS CASE (HARD FAIL)
+      TIERED VIRUSTOTAL SCORING
       ========================= */
-    if (isMaliciousByAnyAV) {
+    const targetDesc = domainFallbackUsed ? `domain ${apexDomain} (unindexed URL path)` : 'this URL';
+
+    if (maliciousCount === 1) {
       return {
-        malicious,
+        malicious: maliciousCount,
         suspicious,
         harmless,
         undetected,
         total,
+        domainFallback: domainFallbackUsed,
+        score: 18,
+        maxScore: 25,
+        status: 'warning',
+        findings: [
+          `⚠ Flagged by 1/${totalLabel} vendors for ${targetDesc} on VirusTotal — likely isolated false positive (-7 pts)`,
+          ...maliciousVendors
+        ],
+        deductions: [
+          {
+            reason: 'Single-vendor VirusTotal detection (likely isolated false positive)',
+            penalty: 7
+          }
+        ]
+      };
+    }
 
+    if (maliciousCount >= 2 && maliciousCount <= 3) {
+      return {
+        malicious: maliciousCount,
+        suspicious,
+        harmless,
+        undetected,
+        total,
+        score: 8,
+        maxScore: 25,
+        status: 'danger',
+        findings: [
+          `✗ Flagged by ${maliciousCount}/${totalLabel} security vendors on VirusTotal (-17 pts)`,
+          ...maliciousVendors
+        ],
+        deductions: [
+          {
+            reason: `${maliciousCount} security vendors flagged this URL as malicious`,
+            penalty: 17
+          }
+        ]
+      };
+    }
+
+    if (maliciousCount >= 4) {
+      return {
+        malicious: maliciousCount,
+        suspicious,
+        harmless,
+        undetected,
+        total,
         score: 0,
         maxScore: 25,
         status: 'danger',
         mandate: 'malicious',
-
-        // ✅ ONLY malicious engines
-        findings: maliciousFindings,
-
+        findings: [
+          `✗ Flagged by ${maliciousCount}/${totalLabel} security vendors on VirusTotal — high-risk threat (-25 pts)`,
+          ...maliciousVendors
+        ],
         deductions: [
           {
-            reason: `${maliciousFindings.length} security vendors flagged this URL as malicious`,
+            reason: `${maliciousCount} security vendors flagged this URL as malicious`,
             penalty: 25
           }
         ]
       };
     }
 
-    /* =========================
-      NON-MALICIOUS CASES
-      ========================= */
-
-    // Suspicious but not malicious
+    // Suspicious only (0 malicious)
     if (suspicious > 0) {
+      const score = Math.max(15, 25 - suspicious * 2);
+      const deducted = 25 - score;
       return {
-        malicious,
+        malicious: 0,
         suspicious,
         harmless,
         undetected,
         total,
-
-        score: Math.max(10, 25 - suspicious * 3),
+        score,
         maxScore: 25,
-        status: 'warning'
+        status: 'warning',
+        findings: [
+          `⚠ ${suspicious}/${totalLabel} security vendors marked this URL suspicious (-${deducted} pts)`
+        ]
       };
     }
 
@@ -341,12 +432,24 @@ async function scanWithVirusTotal(url) {
 
       score: 25,
       maxScore: 25,
-      status: 'safe'
+      status: 'safe',
+      domainFallback: domainFallbackUsed,
+      findings: [
+        `✓ 0/${totalLabel} vendors flagged ${targetDesc}`,
+        `✓ ${harmless} vendors confirmed ${domainFallbackUsed ? 'domain' : 'URL'} harmless`
+      ]
     };
-  }catch (error) {
-        console.error('VirusTotal error:', error);
-        return { error: error.message, score: 0, maxScore: 25 };
-      }
+  } catch (error) {
+    console.error('VirusTotal error:', error);
+    return {
+      error: error.message,
+      score: 0,
+      maxScore: 25,
+      status: 'skipped',
+      available: false,
+      findings: [`ℹ VirusTotal scan error (${error.message}) — excluded from total score`]
+    };
+  }
     }
 
 // AbuseIPDB check (for domain IP)
@@ -355,59 +458,90 @@ async function checkWithAbuseIPDB(domain) {
   
   if (!apiKey) {
     console.warn('⚠️ AbuseIPDB API key not configured');
-    return { 
-      error: 'API key not configured', 
-      score: 15, 
+    return {
+      error: 'API key not configured',
+      score: 0,
       maxScore: 15,
-      status: 'warning',
-      available: false 
+      status: 'skipped',
+      available: false,
+      findings: ['ℹ AbuseIPDB API key not configured — excluded from total score calculation']
     };
   }
   
   try {
-    // First resolve domain to IP using DNS lookup
-    const dns = require('dns').promises;
     let ip;
-    
     try {
       const hostname = new URL(domain.startsWith('http') ? domain : `https://${domain}`).hostname;
-      const addresses = await dns.lookup(hostname);
+      const addresses = await dnsLookupWithTimeout(hostname, 2000);
       ip = addresses.address;
     } catch (dnsError) {
       console.error('DNS lookup error:', dnsError);
-      return { error: 'Could not resolve domain', score: 15, maxScore: 15, status: 'warning' };
+      return {
+        error: 'Could not resolve domain',
+        score: 0,
+        maxScore: 15,
+        status: 'skipped',
+        findings: ['ℹ Could not resolve domain IP for AbuseIPDB lookup — excluded from total score']
+      };
     }
-    
-    const response = await fetch(`https://api.abuseipdb.com/api/v2/check?ipAddress=${ip}&maxAgeInDays=90`, {
-      headers: {
-        'Key': apiKey,
-        'Accept': 'application/json'
-      }
-    });
-    
-    const data = await response.json();
+
+    const { response, cleanup } = await fetchWithTimeout(
+      `https://api.abuseipdb.com/api/v2/check?ipAddress=${ip}&maxAgeInDays=90`,
+      {
+        headers: {
+          'Key': apiKey,
+          'Accept': 'application/json'
+        }
+      },
+      DEFAULT_REQUEST_TIMEOUT_MS
+    );
+    let data;
+    try {
+      data = await response.json();
+    } finally {
+      cleanup();
+    }
     
     if (data.errors) {
       const errorMsg = data.errors[0]?.detail || JSON.stringify(data.errors);
       if (errorMsg.includes('API key') || errorMsg.includes('Invalid') || errorMsg.includes('Unauthorized')) {
         console.error('❌ AbuseIPDB API key error:', errorMsg);
-        return { 
-          error: 'Invalid or expired API key', 
-          score: 15, 
+        return {
+          error: 'Invalid or expired API key',
+          score: 0,
           maxScore: 15,
-          status: 'warning',
-          available: false 
+          status: 'skipped',
+          available: false,
+          findings: ['ℹ AbuseIPDB API key invalid or expired — excluded from total score calculation']
         };
       }
       console.error('AbuseIPDB error:', data.errors);
-      return { error: errorMsg, score: 0, maxScore: 15 };
+      return {
+        error: errorMsg,
+        score: 0,
+        maxScore: 15,
+        status: 'skipped',
+        findings: [`ℹ AbuseIPDB lookup unavailable (${errorMsg}) — excluded from total score`]
+      };
     }
     
     const abuseScore = data.data?.abuseConfidenceScore || 0;
     const totalReports = data.data?.totalReports || 0;
     
     // Calculate our score (higher is better, so invert abuse score)
-    let score = Math.round(15 * (1 - abuseScore / 100));
+    const score = Math.round(15 * (1 - abuseScore / 100));
+    const deducted = 15 - score;
+    const findings = [];
+
+    if (deducted === 0) {
+      findings.push(`✓ IP ${ip} has ${abuseScore}% abuse confidence (${totalReports} reports)`);
+      if (data.data?.isp) {
+        findings.push(`✓ Hosted by ${data.data.isp}`);
+      }
+    } else {
+      const prefix = abuseScore > 50 ? '✗' : '⚠';
+      findings.push(`${prefix} IP ${ip} abuse confidence score: ${abuseScore}% across ${totalReports} reports (-${deducted} pts)`);
+    }
     
     return {
       ip,
@@ -417,18 +551,25 @@ async function checkWithAbuseIPDB(domain) {
       isp: data.data?.isp,
       score,
       maxScore: 15,
-      status: abuseScore > 50 ? 'danger' : abuseScore > 20 ? 'warning' : 'safe'
+      status: abuseScore > 50 ? 'danger' : abuseScore > 20 ? 'warning' : 'safe',
+      findings
     };
   } catch (error) {
     console.error('AbuseIPDB error:', error);
-    return { error: error.message, score: 0, maxScore: 15 };
+    return {
+      error: error.message,
+      score: 0,
+      maxScore: 15,
+      status: 'skipped',
+      findings: [`ℹ AbuseIPDB lookup failed (${error.message}) — excluded from total score`]
+    };
   }
 }
 
 // SSL Certificate check
 async function checkSSL(url) {
   try {
-    const https = require('https');
+    const tls = require('tls');
     const urlObj = new URL(url.startsWith('http') ? url : `https://${url}`);
 
     if (urlObj.protocol !== 'https:') {
@@ -437,30 +578,39 @@ async function checkSSL(url) {
         error: 'Not using HTTPS',
         score: 0,
         maxScore: 15,
-        status: 'danger'
+        status: 'danger',
+        findings: ['✗ URL does not use HTTPS encryption (-15 pts)']
       };
     }
 
     return new Promise((resolve) => {
-      const req = https.request(
+      let settled = false;
+      const done = (payload) => {
+        if (settled) return;
+        settled = true;
+        resolve(payload);
+      };
+
+      const socket = tls.connect(
         {
           host: urlObj.hostname,
-          servername: urlObj.hostname, // 🔥 REQUIRED FOR CLOUDFARE
-          port: 443,
-          method: 'HEAD',
-          timeout: 10000,
+          servername: urlObj.hostname,
+          port: Number(urlObj.port) || 443,
           rejectUnauthorized: true
         },
-        (res) => {
-          const cert = res.socket.getPeerCertificate(true);
+        () => {
+          const cert = socket.getPeerCertificate(true);
+          const tlsProtocol = typeof socket.getProtocol === 'function' ? socket.getProtocol() : null;
+          socket.end();
 
           if (!cert || Object.keys(cert).length === 0) {
-            return resolve({
+            return done({
               valid: false,
               error: 'No certificate found',
               score: 0,
               maxScore: 15,
-              status: 'danger'
+              status: 'danger',
+              findings: ['✗ No TLS/SSL certificate presented by server (-15 pts)']
             });
           }
 
@@ -472,10 +622,12 @@ async function checkSSL(url) {
           const daysUntilExpiry = Math.floor(
             (validTo - now) / (1000 * 60 * 60 * 24)
           );
+          const issuer = cert.issuer?.O || cert.issuer?.CN || 'Unknown';
 
           let score = 15;
           let status = 'safe';
           const deductions = [];
+          const findings = [];
 
           if (!isValid) {
             deductions.push({
@@ -484,6 +636,7 @@ async function checkSSL(url) {
             });
             score = 0;
             status = 'danger';
+            findings.push(`✗ Invalid or expired SSL certificate (expired/invalid: ${cert.valid_to}) (-15 pts)`);
           } else if (daysUntilExpiry < 30) {
             deductions.push({
               reason: 'SSL certificate expires soon',
@@ -491,45 +644,55 @@ async function checkSSL(url) {
             });
             score = 10;
             status = 'warning';
+            findings.push(`✓ Valid ${tlsProtocol ? tlsProtocol + ' ' : ''}certificate issued by ${issuer}`);
+            findings.push(`⚠ SSL certificate expires in ${daysUntilExpiry} days (-5 pts)`);
+          } else {
+            findings.push(`✓ Valid ${tlsProtocol ? tlsProtocol + ' ' : ''}HTTPS certificate issued by ${issuer}`);
+            findings.push(`✓ Hostname verified; expires in ${daysUntilExpiry} days`);
           }
 
-          resolve({
-            valid: true,
-            issuer: cert.issuer?.O || 'Unknown',
+          done({
+            valid: isValid,
+            issuer,
             subject: cert.subject?.CN,
+            protocol: tlsProtocol,
             validFrom: cert.valid_from,
             validTo: cert.valid_to,
             daysUntilExpiry,
             score,
             maxScore: 15,
             status,
-            deductions
+            deductions,
+            findings
           });
         }
       );
 
-      req.on('error', (error) => {
-        resolve({
+      socket.setTimeout(3000);
+
+      socket.on('error', (error) => {
+        socket.destroy();
+        done({
           valid: false,
           error: error.message,
           score: 0,
           maxScore: 15,
-          status: 'danger'
+          status: 'danger',
+          findings: [`✗ SSL/TLS verification failed: ${error.message} (-15 pts)`]
         });
       });
 
-      req.on('timeout', () => {
-        req.destroy();
-        resolve({
+      socket.on('timeout', () => {
+        socket.destroy();
+        done({
           valid: false,
           error: 'Connection timeout',
           score: 5,
           maxScore: 15,
-          status: 'warning'
+          status: 'warning',
+          findings: ['⚠ SSL/TLS handshake timed out after 3000ms (-10 pts)']
         });
       });
-
-      req.end();
     });
   } catch (error) {
     return {
@@ -537,17 +700,18 @@ async function checkSSL(url) {
       error: error.message,
       score: 0,
       maxScore: 15,
-      status: 'danger'
+      status: 'danger',
+      findings: [`✗ SSL check error: ${error.message} (-15 pts)`]
     };
   }
 }
 
-
-// Domain age check using WHOIS-like heuristics
+// Domain lexical analysis
 async function checkDomainAge(url) {
   try {
     const urlObj = new URL(url.startsWith('http') ? url : `https://${url}`);
     const domain = urlObj.hostname;
+    const domainInfo = extractApexDomain(url);
 
     // If hostname is an IP literal, treat as highly suspicious
     const isIp = /^(?:\d{1,3}\.){3}\d{1,3}$/.test(domain) || /^\[[0-9a-f:]+\]$/.test(domain);
@@ -562,42 +726,56 @@ async function checkDomainAge(url) {
             reason: 'IP address used instead of a registered domain',
             penalty: 10
           }
-        ]
+        ],
+        findings: ['✗ Raw IP address used instead of a registered domain (-10 pts)']
       };
     }
     const suspiciousPatterns = [
-      /\d{4,}/, // Long numbers
-      /-{2,}/, // Multiple hyphens
-      /[a-z]{20,}/, // Very long words
-      /\.(tk|ml|ga|cf|gq)$/i, // Free TLD domains often used for phishing
+      { regex: /\d{4,}/, label: 'Long numeric sequence in domain', penalty: 3 },
+      { regex: /-{2,}/, label: 'Multiple consecutive hyphens in domain', penalty: 3 },
+      { regex: /[a-z]{20,}/, label: 'Unusually long domain label (20+ chars)', penalty: 3 },
+      { regex: /\.(tk|ml|ga|cf|gq)$/i, label: 'High-risk free TLD (.tk/.ml/.ga/.cf/.gq)', penalty: 3 }
     ];
 
     let score = 10;
     let status = 'safe';
     const warnings = [];
+    const findings = [];
 
-    for (const pattern of suspiciousPatterns) {
-      if (pattern.test(domain)) {
-        score -= 3;
-        warnings.push(`Suspicious pattern detected: ${pattern.source}`);
+    for (const rule of suspiciousPatterns) {
+      if (rule.regex.test(domain)) {
+        const applied = Math.min(score, rule.penalty);
+        score -= applied;
+        warnings.push(rule.label);
+        findings.push(`⚠ ${rule.label} (-${applied} pts)`);
       }
     }
 
-    // If WHOIS data available via fetchWhois elsewhere, prefer that
-    // The caller may pass a whois object into heuristicsManager for domain-age checks.
-
     if (score < 7) status = 'warning';
     if (score < 4) status = 'danger';
+
+    if (findings.length === 0) {
+      const tldLabel = domainInfo.publicSuffix ? `.${domainInfo.publicSuffix}` : 'standard TLD';
+      findings.push(`✓ Clean TLD (${tldLabel}) and domain structure (${domainInfo.apexDomain || domain})`);
+      findings.push('✓ No suspicious numeric runs, excessive hyphens, or high-risk lexical patterns');
+    }
 
     return {
       domain,
       score: Math.max(0, score),
       maxScore: 10,
       status,
-      warnings
+      warnings,
+      findings
     };
   } catch (error) {
-    return { error: error.message, score: 5, maxScore: 10, status: 'warning' };
+    return {
+      error: error.message,
+      score: 5,
+      maxScore: 10,
+      status: 'warning',
+      findings: [`⚠ Domain lexical analysis error: ${error.message} (-5 pts)`]
+    };
   }
 }
 
@@ -616,13 +794,26 @@ async function fetchWhois(url) {
   }
 
   try {
-    const urlObj = new URL(url.startsWith('http') ? url : `https://${url}`);
-    const domain = urlObj.hostname;
+    const domain = extractApexDomain(url).apexDomain;
+    if (!domain) {
+      return {
+        available: false,
+        score: 10,
+        maxScore: 10,
+        status: 'warning',
+        reason: 'Invalid domain for WHOIS lookup'
+      };
+    }
 
     const whoisUrl = `https://www.whoisxmlapi.com/whoisserver/WhoisService?domainName=${encodeURIComponent(domain)}&apiKey=${apiKey}&outputFormat=JSON`;
 
-    const res = await fetch(whoisUrl);
-    const data = await res.json();
+    const { response: res, cleanup } = await fetchWithTimeout(whoisUrl, {}, DEFAULT_REQUEST_TIMEOUT_MS);
+    let data;
+    try {
+      data = await res.json();
+    } finally {
+      cleanup();
+    }
 
     const parsed = data.WhoisRecord || {};
     const parsedDates = parsed.registryDataParsed || parsed.registryData || {};
@@ -655,216 +846,196 @@ async function fetchWhois(url) {
   }
 }
 
-// Content analysis
-async function analyzeContent(url) {
-  try {
-    const response = await fetch(url.startsWith('http') ? url : `https://${url}`, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; GuardianLink/1.0; Security Scanner)'
-      }
-    });
+// Content analysis is provided by ./lib/contentAnalyzer
+// Redirect chain analysis (consumes preflight redirectChain when provided)
+async function analyzeRedirects(url, preflight = null) {
+  let redirects = [];
+  let hasJsRedirect = false;
+  let hasMetaRefresh = false;
 
-    const html = await response.text();
-    const lowerHtml = html.toLowerCase();
-
-    let score = 15;
-    let status = 'safe';
-    const findings = [];
-
-    // Expanded phishing indicators
-    const phishingKeywords = [
-      'verify your account',
-      'confirm your identity',
-      'suspended account',
-      'unusual activity',
-      'update payment',
-      'click here immediately',
-      'login',
-      'sign in',
-      'username',
-      'password',
-      'bank',
-      'urgent',
-      'FIR',
-      'legal action',
-      'limited time',
-      'security alert',
-      'account locked'
-    ];
-
-    for (const keyword of phishingKeywords) {
-      if (lowerHtml.includes(keyword)) {
-        score -= 3;
-        findings.push(`Suspicious phrase: "${keyword}"`);
-      }
-    }
-
-    // Detect explicit password inputs
-    if (/<input[^>]*type=["']?password["']?/i.test(html)) {
-      score -= 5;
-      findings.push('Password input detected');
-    }
-
-    // Detect meta refresh redirect
-    if (/<meta[^>]*http-equiv=["']?refresh["']?/i.test(html)) {
-      score -= 3;
-      findings.push('Meta refresh redirect detected');
-    }
-
-    // Detect JS redirects
-    if (/(window\.location|document\.location|location\.href|location.replace|location.assign)/i.test(html)) {
-      score -= 3;
-      findings.push('JavaScript redirect detected');
-    }
-
-    // Detect obfuscated script patterns (simple heuristics)
-    if (/(eval\(|unescape\(|atob\(|btoa\()/.test(html) || /%[0-9a-f]{2}/i.test(html)) {
-      score -= 2;
-      findings.push('Potential obfuscated content detected');
-    }
-
-    // Check for hidden forms (improved)
-    if (/<input[^>]*type=["']?hidden["']?/i.test(html) && /password/i.test(html)) {
-      score -= 4;
-      findings.push('Hidden password-related field detected');
-    }
-
-    // Check for external form submissions (keeps prior behaviour)
-    const formMatch = html.match(/<form[^>]*action=["']([^"']+)["']/gi);
-    if (formMatch) {
-      const urlHost = new URL(url.startsWith('http') ? url : `https://${url}`).hostname;
-      for (const form of formMatch) {
-        const actionMatch = form.match(/action=["']([^"']+)["']/i);
-        if (actionMatch && actionMatch[1].startsWith('http')) {
-          try {
-            const formHost = new URL(actionMatch[1]).hostname;
-            if (formHost !== urlHost) {
-              score -= 4;
-              findings.push(`External form submission to: ${formHost}`);
-            }
-          } catch {}
-        }
-      }
-    }
-
-    if (score < 10) status = 'warning';
-    if (score < 5) status = 'danger';
-
+  if (preflight && preflight.reachable === false && (!Array.isArray(preflight.redirectChain) || preflight.redirectChain.length === 0)) {
     return {
-      score: Math.max(0, score),
-      maxScore: 15,
-      status,
-      findings
-    };
-  } catch (error) {
-    return { error: error.message, score: 10, maxScore: 15, status: 'warning' };
-  }
-}
-// Redirect chain analysis
-async function analyzeRedirects(url) {
-  try {
-    const redirects = [];
-    let currentUrl = url.startsWith('http') ? url : `https://${url}`;
-    let maxRedirects = 10;
-
-    while (maxRedirects > 0) {
-      const response = await fetch(currentUrl, {
-        redirect: 'manual',
-        timeout: 5000
-      });
-
-      const location = response.headers.get('location');
-      if (location && (response.status >= 300 && response.status < 400)) {
-        redirects.push({
-          from: currentUrl,
-          to: location,
-          status: response.status
-        });
-        currentUrl = location.startsWith('http') ? location : new URL(location, currentUrl).href;
-        maxRedirects--;
-      } else {
-        break;
-      }
-    }
-
-    let score = 10;
-    let status = 'safe';
-    const deductions = [];
-
-    if (redirects.length > 3) {
-      score -= 3;
-      deductions.push({
-        reason: 'Excessive redirect chain detected',
-        penalty: 3
-      });
-      status = 'warning';
-    }
-
-    if (redirects.length > 5) {
-      score -= 4;
-      status = 'danger';
-    }
-
-    // Check for suspicious redirect destinations and IP destinations
-    for (const redirect of redirects) {
-      try {
-        const toHost = new URL(redirect.to).hostname;
-        if (toHost.includes('bit.ly') || toHost.includes('tinyurl') || toHost.includes('t.co')) {
-          score -= 2;
-          redirect.suspicious = 'known shortener';
-        }
-        if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(toHost) || /^\[[0-9a-f:]+\]$/.test(toHost)) {
-          score -= 3;
-          deductions.push({
-            reason: 'Redirect leads to IP-based destination',
-            penalty: 3
-          });
-        }
-      } catch {}
-    }
-
-    // Fetch final destination content to detect meta/JS redirects not using Location header
-    try {
-      const finalResp = await fetch(currentUrl, { timeout: 8000, redirect: 'follow' });
-      const finalHtml = await finalResp.text();
-      if (/<meta[^>]*http-equiv=["']?refresh["']?/i.test(finalHtml)) {
-        score -= 3;
-      }
-      if (/(window\.location|document\.location|location\.href|location.replace|location.assign)/i.test(finalHtml)) {
-        score -= 3;
-      }
-    } catch (e) {
-      // ignore final content issues
-    }
-
-    if (score < 7) status = 'warning';
-    if (score < 4) status = 'danger';
-
-    return {
-      redirectCount: redirects.length,
-      redirects,
-      score: Math.max(0, score),
+      redirectCount: 0,
+      redirects: [],
+      hasJsRedirect: false,
+      hasMetaRefresh: false,
+      score: 0,
       maxScore: 10,
-      status,
-      deductions
+      status: 'skipped',
+      findings: ['ℹ Target blocked or did not respond to HTTP probe — excluded from score calculation']
     };
-  } catch (error) {
-    return { error: error.message, score: 5, maxScore: 10, status: 'warning' };
   }
+
+  if (preflight && Array.isArray(preflight.redirectChain)) {
+    redirects = preflight.redirectChain;
+    hasJsRedirect = Boolean(preflight.hasJsRedirect);
+    hasMetaRefresh = Boolean(preflight.hasMetaRefresh);
+  } else {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    try {
+      let currentUrl = url.startsWith('http') ? url : `https://${url}`;
+      let maxRedirects = 5;
+
+      while (maxRedirects > 0) {
+        const response = await fetch(currentUrl, {
+          redirect: 'manual',
+          signal: controller.signal
+        });
+
+        const location = response.headers.get('location');
+        if (response.body && typeof response.body.destroy === 'function') {
+          response.body.destroy();
+        }
+        if (location && (response.status >= 300 && response.status < 400)) {
+          const nextUrl = location.startsWith('http') ? location : new URL(location, currentUrl).href;
+          redirects.push({
+            from: currentUrl,
+            to: nextUrl,
+            status: response.status,
+            type: 'http'
+          });
+          currentUrl = nextUrl;
+          maxRedirects--;
+        } else {
+          break;
+        }
+      }
+    } catch (error) {
+      return {
+        error: error.message,
+        score: 0,
+        maxScore: 10,
+        status: 'skipped',
+        findings: [`ℹ Redirect inspection unavailable (${error.message}) — excluded from total score`]
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  let score = 10;
+  let status = 'safe';
+  const deductions = [];
+  const findings = [];
+
+  if (redirects.length > 3) {
+    const chainPenalty = redirects.length > 5 ? 6 : 3;
+    const applied = Math.min(score, chainPenalty);
+    score -= applied;
+    deductions.push({
+      reason: 'Excessive redirect chain detected',
+      penalty: applied
+    });
+    findings.push(`⚠ ${redirects.length} redirect hops detected (-${applied} pts)`);
+  }
+
+  if (hasJsRedirect) {
+    const applied = Math.min(score, 2);
+    score -= applied;
+    deductions.push({
+      reason: 'Client-side JS redirect detected',
+      penalty: applied
+    });
+    findings.push(`⚠ Client-side JS redirect detected (-${applied} pts)`);
+  } else if (hasMetaRefresh) {
+    const applied = Math.min(score, 2);
+    score -= applied;
+    deductions.push({
+      reason: 'Meta refresh redirect detected',
+      penalty: applied
+    });
+    findings.push(`⚠ Meta refresh redirect detected (-${applied} pts)`);
+  }
+
+  // Check for suspicious redirect destinations and IP destinations
+  for (const redirect of redirects) {
+    try {
+      const toHost = new URL(redirect.to).hostname;
+      if (toHost.includes('bit.ly') || toHost.includes('tinyurl') || toHost.includes('t.co')) {
+        const applied = Math.min(score, 2);
+        score -= applied;
+        redirect.suspicious = 'known shortener';
+        findings.push(`⚠ Redirect passes through URL shortener (${toHost}) (-${applied} pts)`);
+      }
+      if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(toHost) || /^\[[0-9a-f:]+\]$/.test(toHost)) {
+        const applied = Math.min(score, 3);
+        score -= applied;
+        deductions.push({
+          reason: 'Redirect leads to IP-based destination',
+          penalty: applied
+        });
+        const ptsNote = applied > 0 ? ` (-${applied} pts)` : ' (cap reached)';
+        if (!findings.some(f => f.includes(`(${toHost})`))) {
+          findings.push(`✗ Redirect leads to raw IP destination (${toHost})${ptsNote}`);
+        }
+      }
+    } catch {}
+  }
+
+  if (score < 7) status = 'warning';
+  if (score < 4) status = 'danger';
+
+  if (findings.length === 0) {
+    if (redirects.length === 0) {
+      findings.push('✓ Direct resolution (0 HTTP redirects)');
+      findings.push('✓ No redirect chain or IP redirect destination detected');
+    } else {
+      findings.push(`✓ ${redirects.length} clean HTTP redirect hop(s) resolved without suspicious targets`);
+    }
+  }
+
+  return {
+    redirectCount: redirects.length,
+    redirects,
+    hasJsRedirect,
+    hasMetaRefresh,
+    score: Math.max(0, score),
+    maxScore: 10,
+    status,
+    deductions,
+    findings
+  };
 }
 
-// Headers security check
-async function checkSecurityHeaders(url) {
+// Headers security check (evaluates final destination headers when preflight provided)
+async function checkSecurityHeaders(url, preflight = null) {
+  let cleanup = () => {};
   try {
-    const response = await fetch(url.startsWith('http') ? url : `https://${url}`, {
-      timeout: 10000
-    });
-    
-    const headers = response.headers;
+    let headers = preflight?.headers || null;
+    if (!headers && preflight && preflight.reachable === false) {
+      return {
+        score: 0,
+        maxScore: 10,
+        status: 'skipped',
+        findings: ['ℹ Target blocked or did not respond to HTTP probe — excluded from score calculation']
+      };
+    }
+    if (!headers) {
+      const result = await fetchWithTimeout(
+        url.startsWith('http') ? url : `https://${url}`,
+        {
+          method: 'GET',
+          redirect: 'follow',
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+          }
+        },
+        DEFAULT_REQUEST_TIMEOUT_MS
+      );
+      cleanup = result.cleanup;
+      const response = result.response;
+      headers = response.headers;
+      if (response.body && typeof response.body.destroy === 'function') {
+        response.body.destroy();
+      }
+    }
+
     let score = 0;
     const maxScore = 10;
     const findings = [];
-    
+
     const securityHeaders = {
       'strict-transport-security': 2,
       'x-content-type-options': 1,
@@ -874,21 +1045,22 @@ async function checkSecurityHeaders(url) {
       'referrer-policy': 1,
       'permissions-policy': 1
     };
-    
+
     for (const [header, points] of Object.entries(securityHeaders)) {
       if (headers.get(header)) {
         score += points;
         findings.push(`✓ ${header}`);
       } else {
-        findings.push(`✗ Missing ${header}`);
+        const prefix = points >= 2 ? '✗' : '⚠';
+        findings.push(`${prefix} Missing ${header} (-${points} pt${points > 1 ? 's' : ''})`);
       }
     }
-    
+
     score = Math.min(score, maxScore);
     let status = 'safe';
     if (score < 7) status = 'warning';
     if (score < 4) status = 'danger';
-    
+
     return {
       score,
       maxScore,
@@ -896,7 +1068,15 @@ async function checkSecurityHeaders(url) {
       findings
     };
   } catch (error) {
-    return { error: error.message, score: 0, maxScore: 10, status: 'warning' };
+    return {
+      error: error.message,
+      score: 0,
+      maxScore: 10,
+      status: 'skipped',
+      findings: [`ℹ Security headers check unavailable (${error.message}) — excluded from total score`]
+    };
+  } finally {
+    cleanup();
   }
 }
 // Main scan endpoint
@@ -919,6 +1099,30 @@ app.post('/api/scan', async (req, res) => {
     });
   }
 
+  // Localhost / Private IP Guard (short-circuit before external APIs)
+  const localCheck = await checkLocalOrPrivateTarget(normalizedUrl);
+  if (localCheck.isLocal) {
+    return res.status(200).json({
+      url: normalizedUrl,
+      overallStatus: 'local',
+      isLocal: true,
+      totalScore: 100,
+      maxTotalScore: 100,
+      percentage: 100,
+      message: localCheck.reason,
+      phases: {
+        preflight: {
+          name: 'Local / Private Network Guard',
+          status: 'local',
+          score: 100,
+          maxScore: 100,
+          reason: localCheck.reason,
+          findings: [`ℹ ${localCheck.reason}`]
+        }
+      }
+    });
+  }
+
   const reachability = await checkURLReachability(normalizedUrl);
 
   if (!reachability.exists) {
@@ -930,42 +1134,78 @@ app.post('/api/scan', async (req, res) => {
           status: 'invalid',
           score: 0,
           maxScore: 0,
-          reason:
-            reachability.status === 404 || reachability.status === 410
+          reason: reachability.dnsFailed
+            ? (reachability.probeReason || 'Domain does not exist (DNS lookup failed)')
+            : reachability.status === 404 || reachability.status === 410
               ? "The entered URL doesn't exist"
-              : "The URL is unreachable or not responding"
+              : (reachability.probeReason || 'The URL is unreachable or not responding')
         }
       }
     });
   }
-  
+
+  const finalUrl = reachability.finalUrl || normalizedUrl;
+  const finalLocalCheck = finalUrl !== normalizedUrl
+    ? await checkLocalOrPrivateTarget(finalUrl)
+    : { isLocal: false };
+  if (finalLocalCheck.isLocal) {
+    return res.status(200).json({
+      url: normalizedUrl,
+      finalUrl,
+      overallStatus: 'local',
+      isLocal: true,
+      totalScore: 100,
+      maxTotalScore: 100,
+      percentage: 100,
+      message: finalLocalCheck.reason,
+      phases: {
+        preflight: {
+          name: 'Local / Private Network Guard',
+          status: 'local',
+          score: 100,
+          maxScore: 100,
+          reason: finalLocalCheck.reason,
+          findings: [`ℹ ${finalLocalCheck.reason}`]
+        }
+      }
+    });
+  }
+
   normalizedUrl = canonicalizeUrl(normalizedUrl);
   const cached = getCachedScan(normalizedUrl);
 
-  if (cached) {
+  const currentCapabilities = {
+    vt: Boolean(process.env.VIRUSTOTAL_API_KEY),
+    abuse: Boolean(process.env.ABUSEIPDB_API_KEY),
+    ml: isModelAvailable()
+  };
+  const cachedCaps = cached?.metadata?.capabilities;
+  const capabilitiesMatch =
+    cachedCaps &&
+    cachedCaps.vt === currentCapabilities.vt &&
+    cachedCaps.abuse === currentCapabilities.abuse &&
+    cachedCaps.ml === currentCapabilities.ml;
+
+  if (cached && cached.metadata && cached.metadata.phases && capabilitiesMatch) {
+    const cachedPhases = cached.metadata.phases;
+    for (const phase of Object.values(cachedPhases)) {
+      ensurePhaseFindings(phase);
+    }
     return res.json({
       url: normalizedUrl,
       cached: true,
       cachedAgeSeconds: Math.floor(cached.ageMs / 1000),
-      totalScore: cached.confidence,
-      maxTotalScore: 100,
+      totalScore: cached.metadata.totalScore ?? cached.confidence,
+      maxTotalScore: cached.metadata.maxTotalScore ?? 100,
       percentage: cached.confidence,
       overallStatus: cached.verdict,
       message: 'Result served from cache (within 24 hours)',
-      phases: {
-        cache: {
-          name: 'Cached Result',
-          score: cached.confidence,
-          maxScore: 100,
-          status: cached.verdict,
-          reason: 'Previously scanned within 24 hours'
-        }
-      }
+      phases: cachedPhases
     });
   }
 
   // Phase 1: Whitelist check (fast)
-  const whitelistMatch = rulesManager.isWhitelisted(url);
+  const whitelistMatch = rulesManager.isWhitelisted(finalUrl) || rulesManager.isWhitelisted(url);
 
   if (whitelistMatch) {
     console.log(`Whitelist hit for ${url} (source: ${whitelistMatch.source || 'local'}) - skipping checks`);
@@ -985,7 +1225,7 @@ app.post('/api/scan', async (req, res) => {
   }
 
   // Phase 2: Local blacklist (fast)
-  const blacklistMatch = rulesManager.isBlacklisted(url);
+  const blacklistMatch = rulesManager.isBlacklisted(finalUrl) || rulesManager.isBlacklisted(url);
   if (blacklistMatch) {
     console.log(`Local blacklist hit for ${url} (source: ${blacklistMatch.source || 'local'}) - blocked`);
     const results = {
@@ -1019,33 +1259,85 @@ app.post('/api/scan', async (req, res) => {
   const results = {
     scanId,
     url,
+    finalUrl,
+    redirected: finalUrl !== normalizedUrl && finalUrl !== url,
     timestamp: new Date().toISOString(),
     phases: {},
     source: source || 'website'
   };
   
 try {
-    // If DNS resolved, run full checks in parallel; otherwise run a conservative set and mark skipped phases
-    let virusTotal, abuseIPDB, ssl, domainAge, content, redirects, securityHeaders, whois;
-    [
-      virusTotal,
-      abuseIPDB,
-      ssl,
-      domainAge,
-      content,
-      redirects,
-      securityHeaders,
-      whois
-    ] = await Promise.all([
-      scanWithVirusTotal(url),
-      checkWithAbuseIPDB(url),
-      checkSSL(url),
-      checkDomainAge(url),
-      analyzeContent(url),
-      analyzeRedirects(url),
-      checkSecurityHeaders(url),
-      fetchWhois(url)
+    const unwrap = (settled, fallback) =>
+      settled.status === 'fulfilled'
+        ? settled.value
+        : { ...fallback, error: settled.reason?.message || 'Check failed' };
+
+    const [
+      vtSettled,
+      abuseSettled,
+      sslSettled,
+      domainAgeSettled,
+      contentSettled,
+      redirectsSettled,
+      headersSettled,
+      rdapSettled,
+      feedSettled
+    ] = await Promise.allSettled([
+      scanWithVirusTotal(finalUrl),
+      checkWithAbuseIPDB(finalUrl),
+      checkSSL(finalUrl),
+      checkDomainAge(finalUrl),
+      analyzeContent(finalUrl, { preflight: reachability }),
+      analyzeRedirects(url, reachability),
+      checkSecurityHeaders(finalUrl, reachability),
+      rdapLookup(finalUrl),
+      checkFeedIntelligence(finalUrl)
     ]);
+
+    const virusTotal = unwrap(vtSettled, { score: 0, maxScore: 25, status: 'skipped', available: false });
+    const abuseIPDB = unwrap(abuseSettled, { score: 0, maxScore: 15, status: 'skipped', available: false });
+    const ssl = unwrap(sslSettled, { score: 0, maxScore: 15, status: 'warning', valid: false });
+    const domainAge = unwrap(domainAgeSettled, { score: 10, maxScore: 10, status: 'warning' });
+    const contentRaw = unwrap(contentSettled, { score: 0, maxScore: 15, status: 'skipped', findings: [] });
+    const redirects = unwrap(redirectsSettled, { score: 10, maxScore: 10, status: 'warning', redirectCount: 0, redirects: [] });
+    const securityHeaders = unwrap(headersSettled, { score: 0, maxScore: 10, status: 'skipped', findings: [] });
+    const rdap = unwrap(rdapSettled, { available: false, ageStatus: 'unknown', ageInDays: null, registeredDate: null, riskPoints: 0, score: 10, maxScore: 10, status: 'warning', deductions: [] });
+    const feedReputation = unwrap(feedSettled, { score: 25, maxScore: 25, status: 'safe', findings: [] });
+
+    // Dual-mode ML: uses Hybrid (Group A+B) when HTML was fetched cleanly, otherwise Lexical (Group A)
+    const htmlForMl = contentRaw.html || (reachability.reachable !== false && reachability.status < 400 ? reachability.html : null);
+    const mlClassification = await classifyUrl(finalUrl, {
+      html: htmlForMl,
+      statusCode: reachability.reachable === false ? null : reachability.status
+    });
+
+    // Calibrate ML deduction on established domains (>= 365 days) with clean external reputation
+    const isEstablishedDomain = typeof rdap?.ageInDays === 'number' && rdap.ageInDays >= 365;
+    const vtClean = (virusTotal?.malicious || 0) === 0 && virusTotal?.status !== 'danger';
+    const abuseClean = (abuseIPDB?.abuseConfidenceScore || 0) <= 20;
+    const feedsClean = !feedReputation?.blocked && !feedReputation?.ipBlocked;
+
+    if (
+      mlClassification.available &&
+      typeof mlClassification.score === 'number' &&
+      mlClassification.score < 6 &&
+      isEstablishedDomain &&
+      vtClean &&
+      abuseClean &&
+      feedsClean
+    ) {
+      const ageYears = Math.floor(rdap.ageInDays / 365);
+      mlClassification.score = 6;
+      mlClassification.status = 'warning';
+      mlClassification.verdict = 'suspicious';
+      mlClassification.calibratedForEstablishedDomain = true;
+      mlClassification.findings = [
+        `⚠ Elevated lexical/form complexity on established domain (${ageYears} yrs old) (-4 pts)`
+      ];
+    }
+
+    const { html: _omitHtml, ...content } = contentRaw;
+
     results.phases = {
       virusTotal: { name: 'VirusTotal Analysis', ...virusTotal },
       abuseIPDB: { name: 'AbuseIPDB Check', ...abuseIPDB },
@@ -1054,113 +1346,80 @@ try {
       content: { name: 'Content Analysis', ...content },
       redirects: { name: 'Redirect Analysis', ...redirects },
       securityHeaders: { name: 'Security Headers', ...securityHeaders },
-      whois: { name: 'WHOIS Lookup', ...whois }
+      rdap: { name: 'RDAP Registry Lookup', ...rdap },
+      feedReputation: { name: 'Feed Threat Intelligence', ...feedReputation },
+      mlClassification: { name: 'Lexical ML Classifier', ...mlClassification }
     };
 
-
-  // Evaluate heuristics against the gathered context
-  const domain = (() => {
-    try { return new URL(url.startsWith('http') ? url : `https://${url}`).hostname; }
-    catch { return url; }
-  })();
-
-  const heuristicContext = {
+  const domain = extractApexDomain(finalUrl).hostname || finalUrl;
+  const heuristicContext = buildHeuristicContext(finalUrl, {
     domain,
     ssl,
     content,
-    whois,
+    rdap,
     redirects,
     securityHeaders,
-    abuseIPDB,
+    abuseIPDB
+  });
 
-    country: abuseIPDB?.countryCode?.toLowerCase(),
-    asn_abuse_score: abuseIPDB?.abuseConfidenceScore,
-    asn_bulletproof: abuseIPDB?.isBulletproof === true,
-    
+  const heuristicsResult = heuristicsManager.evaluate(finalUrl, heuristicContext);
 
-    redirect_count: redirects?.redirectCount ?? 0,
-    redirect_to_ip: (redirects?.redirects || []).some(r => {
-      try {
-        return /^\d{1,3}(\.\d{1,3}){3}$/.test(new URL(r.to).hostname);
-      } catch {
-        return false;
-      }
-    }),
-    redirect_via_shortener: (redirects?.redirects || []).some(r =>
-      /bit\.ly|tinyurl|t\.co|goo\.gl/i.test(r.to)
-    ),
-    redirect_cross_tld: (redirects?.redirects || []).some(r => {
-      try {
-        return new URL(r.from).hostname.split('.').pop() !==
-              new URL(r.to).hostname.split('.').pop();
-      } catch {
-        return false;
-      }
-    }),
-
-    password_field: (content?.findings || []).some(f =>
-      /password input/i.test(f)
-    ),
-    hidden_inputs: (content?.findings || []).some(f =>
-      /hidden input/i.test(f)
-    ),
-    external_form_action: (content?.findings || []).some(f =>
-      /External form submission/i.test(f)
-    ),
-    js_redirect: (content?.findings || []).some(f =>
-      /JavaScript redirect/i.test(f)
-    ),
-    meta_refresh: (content?.findings || []).some(f =>
-      /Meta refresh/i.test(f)
-    ),
-    login_form_detected: (content?.findings || []).some(f =>
-      /login|sign in/i.test(f)
-    ),
-
-    auto_download: (content?.findings || []).some(f =>
-      /automatic download/i.test(f)
-    ) ,
-    domain: (() => { try { return new URL(url).hostname; } catch { return url; } })() 
+  results.phases.heuristics = {
+    name: 'Heuristic Rules',
+    ...heuristicsResult,
+    deductions: (heuristicsResult.findings || [])
+      .filter(f => f && typeof f === 'object' && typeof f.scoreImpact === 'number')
+      .map(f => ({
+        reason: f.description || f.id,
+        penalty: f.scoreImpact
+      }))
   };
 
-  const heuristicsResult = heuristicsManager.evaluate(url, heuristicContext);
-
-  results.phases.heuristics = {name: 'Heuristic Rules', ...heuristicsResult, 
-                              deductions: (heuristicsResult.matchedRules || []).map(r => ({reason: r.description || r.id, 
-                              penalty: r.score}))};
+    // Enforce explicit findings on every phase before scoring/returning
+    for (const phase of Object.values(results.phases)) {
+      ensurePhaseFindings(phase);
+    }
   
-    // Calculate total score
+    // Calculate total score (excluding skipped/offline checks)
     let totalScore = 0;
     let maxTotalScore = 0;
     
     for (const phase of Object.values(results.phases)) {
+      if (phase.status === 'skipped') continue;
       totalScore += phase.score || 0;
       maxTotalScore += phase.maxScore || 0;
     }
     
     results.totalScore = totalScore;
     results.maxTotalScore = maxTotalScore;
-    results.percentage = Math.round((totalScore / maxTotalScore) * 100);
+    results.percentage = maxTotalScore > 0 ? Math.round((totalScore / maxTotalScore) * 100) : 100;
     
-    if (results.phases.virusTotal?.mandate === 'malicious') {
-      try {
-        learnFromVirusTotal(url, {
-          virusTotal: results.phases.virusTotal,
-          content,
-          redirects,
-          domain,
-          abuseIPDB,
-          ssl
-        });
-      } catch (e) {
-        console.warn('Heuristic learning failed:', e.message);
+    const isVtMalicious = results.phases.virusTotal?.mandate === 'malicious';
+    const isFeedBlocked = results.phases.feedReputation?.mandate === 'malicious';
+
+    if (isVtMalicious || isFeedBlocked) {
+      if (isVtMalicious) {
+        try {
+          learnFromVirusTotal(url, {
+            virusTotal: results.phases.virusTotal,
+            content,
+            redirects,
+            domain,
+            abuseIPDB,
+            ssl
+          });
+        } catch (e) {
+          console.warn('Heuristic learning failed:', e.message);
+        }
       }
       results.overallStatus = 'danger';
       results.percentage = Math.min(results.percentage, 20);
 
       results.securityDecision = {
         action: 'BLOCK',
-        reason: 'VirusTotal flagged malicious by at least one antivirus engine',
+        reason: isFeedBlocked 
+          ? `Blocked by threat intelligence feed: ${results.phases.feedReputation.source} (${results.phases.feedReputation.threat_type})`
+          : 'VirusTotal flagged malicious by at least one antivirus engine',
         confidence: 'HIGH'
       };
     }
@@ -1189,6 +1448,14 @@ try {
       results.percentage,
       {
         score: results.percentage,
+        totalScore: results.totalScore,
+        maxTotalScore: results.maxTotalScore,
+        phases: results.phases,
+        capabilities: {
+          vt: Boolean(process.env.VIRUSTOTAL_API_KEY),
+          abuse: Boolean(process.env.ABUSEIPDB_API_KEY),
+          ml: isModelAvailable()
+        },
         blocked: results.overallStatus === 'danger',
         source: 'full-scan'
       }
@@ -1263,6 +1530,17 @@ app.post('/api/scan/realtime', verifyExtensionToken, async (req, res) => {
     return res.status(400).json({ error: 'Invalid URL', message: 'Provided URL is not a valid URL' });
   }
 
+  const localRealtime = await checkLocalOrPrivateTarget(url);
+  if (localRealtime.isLocal) {
+    return res.json({
+      verdict: 'ALLOW',
+      overallStatus: 'local',
+      isLocal: true,
+      riskScore: 100,
+      reason: localRealtime.reason
+    });
+  }
+
   try {
     const reachability = await checkURLReachability(
     url.startsWith('http') ? url : `https://${url}`
@@ -1308,6 +1586,13 @@ app.post('/api/scan/realtime', verifyExtensionToken, async (req, res) => {
   };
   
   try {
+    // Fast local checks
+    const feedReputation = await checkFeedIntelligence(url);
+    const mlClassification = await classifyUrl(url);
+
+    results.feedReputation = feedReputation;
+    results.mlClassification = mlClassification;
+
     // Quick analysis for extension (with timeouts)
     const timeout = (promise, ms) => Promise.race([
       promise,
@@ -1321,10 +1606,24 @@ app.post('/api/scan/realtime', verifyExtensionToken, async (req, res) => {
     
     results.virusTotal = virusTotal.status === 'fulfilled' ? virusTotal.value : { error: 'Timeout' };
     results.abuseIPDB = abuseIPDB.status === 'fulfilled' ? abuseIPDB.value : { error: 'Timeout' };
+    
     let riskScore = 100;
-    if (results.virusTotal.malicious > 0) riskScore -= 25;
-    if (results.virusTotal.suspicious > 0) riskScore -= 10;
-    if (results.abuseIPDB.abuseConfidenceScore > 50) riskScore -= 15;
+    if (feedReputation.blocked) {
+      riskScore = 0; // Force immediate block
+    } else {
+      if (results.virusTotal.malicious > 0) riskScore -= 25;
+      if (results.virusTotal.suspicious > 0) riskScore -= 10;
+      if (results.abuseIPDB.abuseConfidenceScore > 50) riskScore -= 15;
+      
+      // Deduct based on local ML prediction
+      if (mlClassification.available) {
+        if (mlClassification.verdict === 'phishing') {
+          riskScore -= Math.round(40 * mlClassification.phishingProbability);
+        } else if (mlClassification.verdict === 'malware') {
+          riskScore -= Math.round(40 * mlClassification.malwareProbability);
+        }
+      }
+    }
     
     results.riskScore = Math.max(0, Math.min(100, riskScore));
     results.verdict = riskScore < 30 ? 'BLOCK' : riskScore < 60 ? 'WARN' : 'ALLOW';
@@ -1400,6 +1699,121 @@ app.use((err, req, res, next) => {
   });
 });
 
+function ensurePhaseFindings(phase) {
+  if (!phase || typeof phase !== 'object') return phase;
+  const findings = Array.isArray(phase.findings) ? [...phase.findings] : [];
+
+  if (phase.status === 'skipped') {
+    if (findings.length === 0) {
+      findings.push(`ℹ ${phase.name || 'Check'} skipped — excluded from total score calculation`);
+    }
+    phase.findings = findings;
+    return phase;
+  }
+
+  const hasDeduction =
+    typeof phase.score === 'number' &&
+    typeof phase.maxScore === 'number' &&
+    phase.score < phase.maxScore;
+
+  if (hasDeduction) {
+    const hasNegativeFinding = findings.some(f => {
+      if (f && typeof f === 'object') return true;
+      if (typeof f === 'string') return /^[✗⚠]/.test(f) || !f.startsWith('✓');
+      return false;
+    });
+
+    if (!hasNegativeFinding) {
+      const lost = phase.maxScore - phase.score;
+      findings.push(`⚠ ${lost} point(s) deducted — inspect rule breakdown`);
+    }
+  } else if (findings.length === 0) {
+    findings.push(`✓ ${phase.name || 'Check'} passed with full score`);
+  }
+
+  phase.findings = findings;
+  return phase;
+}
+
+function buildHeuristicContext(url, { domain, ssl, content, rdap, redirects, securityHeaders, abuseIPDB } = {}) {
+  const resolvedDomain = domain || extractApexDomain(url).hostname || url;
+  const contentFindings = content?.findings || [];
+  return {
+    domain: resolvedDomain,
+    ssl,
+    content,
+    rdap,
+    whois: {
+      createdDate: rdap?.registeredDate || null
+    },
+    redirects,
+    securityHeaders,
+    abuseIPDB,
+
+    country: abuseIPDB?.countryCode?.toLowerCase(),
+    asn_abuse_score: abuseIPDB?.abuseConfidenceScore,
+    asn_bulletproof: abuseIPDB?.isBulletproof === true,
+
+    redirect_count: redirects?.redirectCount ?? 0,
+    redirect_to_ip: (redirects?.redirects || []).some(r => {
+      try {
+        return /^\d{1,3}(\.\d{1,3}){3}$/.test(new URL(r.to).hostname);
+      } catch {
+        return false;
+      }
+    }),
+    redirect_via_shortener: (redirects?.redirects || []).some(r =>
+      /bit\.ly|tinyurl|t\.co|goo\.gl/i.test(r.to)
+    ),
+    redirect_cross_tld: (redirects?.redirects || []).some(r => {
+      try {
+        return new URL(r.from).hostname.split('.').pop() !==
+          new URL(r.to).hostname.split('.').pop();
+      } catch {
+        return false;
+      }
+    }),
+
+    password_field: Boolean(
+      content?.hasPasswordField ?? contentFindings.some(f => /password input/i.test(f))
+    ),
+    hidden_inputs: Boolean(
+      content?.hiddenPasswordField ?? contentFindings.some(f => /hidden password/i.test(f))
+    ),
+    external_form_action: Boolean(
+      content?.externalFormAction ?? contentFindings.some(f => /External form submission/i.test(f))
+    ),
+    js_redirect: Boolean(
+      content?.jsRedirect ||
+      redirects?.hasJsRedirect ||
+      contentFindings.some(f => /JavaScript redirect/i.test(f))
+    ),
+    meta_refresh: Boolean(
+      content?.metaRefresh ||
+      redirects?.hasMetaRefresh ||
+      contentFindings.some(f => /Meta refresh/i.test(f))
+    ),
+    login_form_detected: Boolean(
+      content?.hasLoginForm ?? contentFindings.some(f => /login|sign in/i.test(f))
+    ),
+    auto_download: contentFindings.some(f => /automatic download/i.test(f))
+  };
+}
+
+module.exports = {
+  app,
+  scanWithVirusTotal,
+  ensurePhaseFindings,
+  buildHeuristicContext,
+  checkURLReachability,
+  checkSSL,
+  checkDomainAge,
+  analyzeContent,
+  analyzeRedirects,
+  checkSecurityHeaders
+};
+
+if (require.main === module) {
 app.listen(PORT, () => {
   console.log(`
 ╔═══════════════════════════════════════════════════════════╗
@@ -1423,4 +1837,13 @@ app.listen(PORT, () => {
   console.log(`  VirusTotal: ${process.env.VIRUSTOTAL_API_KEY ? '✓' : '✗'}`);
   console.log(`  AbuseIPDB:  ${process.env.ABUSEIPDB_API_KEY ? '✓' : '✗'}`);
   console.log(`  WHOIS:      ${process.env.WHOIS_API_KEY ? '✓' : '✗'}`);
+
+  // Start Feed Manager scheduler & Load ML model
+  try {
+    feedManager.startScheduler();
+  } catch (err) {
+    console.error('[Startup] Failed to start feed manager:', err.message);
+  }
+  loadModel();
 });
+}

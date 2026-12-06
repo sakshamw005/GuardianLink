@@ -41,22 +41,26 @@
 - 🔗 **Link Extension** – Auto-connect your browser extension
 - 📱 **Check Status** – See if extension is online & synced
 
-### Security Analysis
-1. **VirusTotal** – Check against 25+ antivirus engines (25 pts)
-2. **AbuseIPDB** – IP-based threat intelligence (15 pts)
-3. **SSL Certificate** – HTTPS validity & certificate chain (15 pts)
-4. **Domain Age** – Analyze domain registration patterns (10 pts)
-5. **Content Analysis** – Detect phishing keywords (15 pts)
-6. **Redirect Chains** – Check for suspicious redirects (10 pts)
-7. **Security Headers** – Validate CSP, HSTS, etc. (10 pts)
+### Security Analysis Layers (Normalized 0–100 Safety Score)
+1. **Local / Private Network Guard (Pre-Flight)** – Short-circuits `localhost`, `127.0.0.0/8`, RFC1918 private IPs, and `::1` without external queries.
+2. **Smart Pre-Flight & Redirect Resolution** – Probes via `HEAD` (auto-upgrading to `GET` with browser headers), follows up to 5 HTTP `3xx`, `<meta refresh>`, and client-side JS redirects (`window.location` / `location.replace`) to resolve the final destination URL.
+3. **VirusTotal** – Tiered vendor reputation (25 pts: `0` flags = `25/25`, `1` flag = `18/25` isolated FP warning, `2–3` = `8/25`, `>= 4` = `0/25` high-risk alert).
+4. **AbuseIPDB** – IP-based threat intelligence (15 pts).
+5. **SSL Certificate** – Direct `tls.connect` HTTPS validity & certificate chain (15 pts).
+6. **Domain Analysis** – Lexical pattern & TLD inspection (10 pts).
+7. **Content Analysis** – Final-destination HTML/DOM phishing indicator scan (15 pts).
+8. **Redirect Analysis** – Redirect chain & single deduplicated client-side JS redirect check (10 pts).
+9. **Security Headers** – Final-destination CSP, HSTS, X-Frame-Options, etc. (10 pts).
+10. **RDAP Registry Lookup** – PSL apex-domain age & registrar lookup with 3s timeout and 0-penalty fail-safe (10 pts).
+11. **Feed Threat Intelligence** – SQLite-cached PhishTank, OpenPhish, Spamhaus DROP/EDROP, and optional URLhaus (`ABUSECH_AUTH_KEY`) lookups with `< 6h` startup cache (25 pts).
+12. **Dual-Mode ML Classifier** – `StealthPhisher` Random Forest ensembles (10 pts): uses Hybrid 56-feature (URL + HTML/DOM) inference when HTML is fetched cleanly, and falls back seamlessly to Lexical 26-feature inference when bot-blocked/unreachable or in real-time mode.
+13. **Heuristic Rules** – Contextualized behavioral & structural rules with compound login scoring (25 pts).
 
-
-### Risk Scoring
-- **🔴 CRITICAL** (75+) – Immediate threat, block access
-- **🟠 HIGH** (55-74) – High risk, block with warning
-- **🟡 MEDIUM** (35-54) – Suspicious, warn user
-- **🟢 LOW** (15-34) – Minor risk, show notice
-- **✅ SAFE** (0-14) – No threats detected
+### Unified Safety Score & Verdicts
+The top gauge, phase scores, and final verdict share one normalized scale (`activeScore / activeMaxScore * 100`, excluding `skipped` checks):
+- **✅ SAFE** (`80–100`) – Low Risk (`0–20%` risk)
+- **🟡 CAUTION** (`50–79`) – Moderate Risk (`21–50%` risk)
+- **🔴 DANGER / BLOCKED** (`0–49`, or `>= 4` VirusTotal vendors / threat-feed blocklist match) – High Risk (`51–100%` risk)
 
 ---
 
@@ -121,6 +125,8 @@ DATABASE_URL=./guardianlink.db
 # External APIs
 VIRUSTOTAL_API_KEY=your_key_here
 ABUSEIPDB_API_KEY=your_key_here
+# Optional: URLhaus v2 export key (https://auth.abuse.ch/)
+ABUSECH_AUTH_KEY=your_key_here
 
 
 # Frontend URL (for CORS)
@@ -291,6 +297,13 @@ npm run test:watch
 ```bash
 cd backend
 npm test
+```
+
+### Dual-Mode ML Training (`StealthPhisher`)
+Train both `model_lexical.json` (26 Group A URL features) and `model_hybrid.json` (56 Group A URL + Group B HTML/DOM features) with domain-grouped splitting (`GroupShuffleSplit` on `Domain`):
+```bash
+pip install pandas numpy scikit-learn
+python backend/scripts/train_stealthphisher_models.py --data path/to/StealthPhisher2025.csv
 ```
 
 ### Manual Testing Checklist
