@@ -19,7 +19,7 @@
 | **Tech Stack** | React, TypeScript, Node.js, Chrome API |
 | **Deployment** | Browser Extension + Web Dashboard |
 | **Key Features** | Real-time URL scanning, offline detection, threat analysis |
-| **Team** | [Saksham Wadhwa](#-team), [Arjit Sharma](#-team) |
+| **Team** | [Saksham Wadhwa](#-team),|
 
 <div align="center">
   <img src="https://img.shields.io/badge/React-20232A?style=for-the-badge&logo=react" />
