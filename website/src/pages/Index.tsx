@@ -225,8 +225,9 @@ const Index = () => {
 
       {/* Footer */}
       <footer className="relative z-10 border-t border-border/50 bg-background/80 backdrop-blur-xl">
-        <div className="container py-8 text-center text-sm text-muted-foreground">
+        <div className="container py-8 text-center text-sm text-muted-foreground space-y-1">
           <p>Guardian Link — Multi-Layer URL Security Scanner</p>
+          <p className="text-foreground/80 font-medium">Made with ❤️ by GuardianLink Team</p>
         </div>
       </footer>
     </div>
