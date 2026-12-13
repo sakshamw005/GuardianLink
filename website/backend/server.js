@@ -1125,6 +1125,30 @@ app.post('/api/scan', async (req, res) => {
 
   const reachability = await checkURLReachability(normalizedUrl);
 
+  const preflightHttpStatus = reachability.statusCode ?? reachability.status;
+  if (preflightHttpStatus === 404 || preflightHttpStatus === 410) {
+    const notFoundLabel = preflightHttpStatus === 410 ? 'HTTP 410 Gone' : 'HTTP 404 Not Found';
+    const notFoundMsg = `The entered URL doesn't exist (${notFoundLabel})`;
+    return res.status(200).json({
+      url: normalizedUrl,
+      finalUrl: reachability.finalUrl || normalizedUrl,
+      overallStatus: 'not_found',
+      statusCode: preflightHttpStatus,
+      error: notFoundMsg,
+      message: notFoundMsg,
+      phases: {
+        reachability: {
+          name: 'URL Reachability Check',
+          status: 'invalid',
+          statusCode: preflightHttpStatus,
+          score: 0,
+          maxScore: 0,
+          reason: notFoundMsg
+        }
+      }
+    });
+  }
+
   if (!reachability.exists) {
     return res.status(200).json({
       overallStatus: 'invalid',
@@ -1545,6 +1569,19 @@ app.post('/api/scan/realtime', verifyExtensionToken, async (req, res) => {
     const reachability = await checkURLReachability(
     url.startsWith('http') ? url : `https://${url}`
   );
+
+  const realtimeHttpStatus = reachability.statusCode ?? reachability.status;
+  if (realtimeHttpStatus === 404 || realtimeHttpStatus === 410) {
+    const notFoundLabel = realtimeHttpStatus === 410 ? 'HTTP 410 Gone' : 'HTTP 404 Not Found';
+    const notFoundMsg = `The entered URL doesn't exist (${notFoundLabel})`;
+    return res.json({
+      verdict: 'ALLOW',
+      overallStatus: 'not_found',
+      statusCode: realtimeHttpStatus,
+      error: notFoundMsg,
+      reason: notFoundMsg
+    });
+  }
 
   if (!reachability.exists) {
     return res.json({

@@ -39,12 +39,13 @@ interface ScanResult {
   maxScore: number;
   details?: string;
 }
-type OverallStatus = "safe" | "warning" | "danger" | "invalid" | "local";
+type OverallStatus = "safe" | "warning" | "danger" | "invalid" | "not_found" | "local";
 interface ScanResponseFull {
   url: string;
   finalUrl?: string;
   redirected?: boolean;
   isLocal?: boolean;
+  error?: string;
   message?: string;
   timestamp: string;
   phases: {
@@ -241,8 +242,10 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
             return null;
           }
 
-        if (data.overallStatus === "invalid") {
+        if (data.overallStatus === "not_found" || data.overallStatus === "invalid") {
             setError(
+              data.error ||
+              data.message ||
               data.phases?.reachability?.reason ||
               "The entered URL doesn't exist"
             );
@@ -520,7 +523,7 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
 
       {/* Results Section */}
       <AnimatePresence>
-        {!error && !localNotice && (scanning || scanComplete) && fullScanResponse?.overallStatus !== "invalid" && fullScanResponse?.overallStatus !== "local" && (
+        {!error && !localNotice && (scanning || scanComplete) && fullScanResponse?.overallStatus !== "invalid" && fullScanResponse?.overallStatus !== "not_found" && fullScanResponse?.overallStatus !== "local" && (
           <motion.div
             initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}
@@ -644,7 +647,7 @@ export function URLScanner({ onScanComplete }: URLScannerProps) {
 
       {/* Detailed Results Section */}
       <AnimatePresence>
-        {scanComplete && fullScanResponse && fullScanResponse.overallStatus !== "invalid" && fullScanResponse.overallStatus !== "local" && (
+        {scanComplete && fullScanResponse && fullScanResponse.overallStatus !== "invalid" && fullScanResponse.overallStatus !== "not_found" && fullScanResponse.overallStatus !== "local" && (
           <motion.div
             initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}

@@ -759,3 +759,66 @@ test('POST /api/scan completes full non-HTML scan on HTTP-blocked gemini.google.
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('HTTP 404/410 targets stop after preflight and return overallStatus=not_found without scoring', async () => {
+  const redirected404 = await preflightResolve('https://example.com/missing-route', {
+    dnsLookupImpl: async () => ({ address: '93.184.216.34', family: 4 }),
+    fetchImpl: async (url) => {
+      if (url === 'https://example.com/missing-route') {
+        return new Response(null, {
+          status: 301,
+          headers: { location: 'https://www.example.com/missing-route' }
+        });
+      }
+      return new Response('Not Found', {
+        status: 404,
+        headers: { 'content-type': 'text/html' }
+      });
+    }
+  });
+  assert.equal(redirected404.exists, false);
+  assert.equal(redirected404.statusCode, 404);
+
+  const gone410 = await preflightResolve('https://example.com/removed', {
+    dnsLookupImpl: async () => ({ address: '93.184.216.34', family: 4 }),
+    fetchImpl: async () => new Response('Gone', { status: 410 })
+  });
+  assert.equal(gone410.exists, false);
+  assert.equal(gone410.statusCode, 410);
+
+  clearCache();
+  const server = http.createServer(app);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  try {
+    const [scanRes, realtimeRes] = await Promise.all([
+      fetch(`http://127.0.0.1:${port}/api/scan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: 'https://johnsoncontrols.com/sakshamwadhwa' })
+      }),
+      fetch(`http://127.0.0.1:${port}/api/scan/realtime`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: 'https://johnsoncontrols.com/sakshamwadhwa' })
+      })
+    ]);
+
+    const scanBody = await scanRes.json();
+    assert.equal(scanRes.status, 200);
+    assert.equal(scanBody.overallStatus, 'not_found');
+    assert.equal(scanBody.statusCode, 404);
+    assert.equal(scanBody.error, "The entered URL doesn't exist (HTTP 404 Not Found)");
+    assert.equal(scanBody.phases.virusTotal, undefined);
+
+    const rtBody = await realtimeRes.json();
+    assert.equal(realtimeRes.status, 200);
+    assert.equal(rtBody.overallStatus, 'not_found');
+    assert.equal(rtBody.statusCode, 404);
+    assert.equal(rtBody.error, "The entered URL doesn't exist (HTTP 404 Not Found)");
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise(resolve => server.close(resolve));
+  }
+});

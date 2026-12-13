@@ -296,6 +296,7 @@ async function preflightResolve(inputUrl, options = {}) {
           dnsFailed: true,
           reachable: false,
           status: 'DNS_NOT_FOUND',
+          statusCode: null,
           probeStatus: 'dns_failed',
           probeReason: 'Domain does not exist (DNS lookup failed)',
           finalUrl: currentUrl,
@@ -336,6 +337,7 @@ async function preflightResolve(inputUrl, options = {}) {
             getErr && (getErr.name === 'AbortError' || getErr.name === 'TimeoutError')
               ? 'TIMEOUT'
               : 'HTTP_PROBE_BLOCKED',
+          statusCode: null,
           probeStatus: 'blocked_or_timeout',
           probeReason: getErr?.message || 'Target blocked or did not respond to HTTP probe',
           error: getErr?.message,
@@ -350,19 +352,7 @@ async function preflightResolve(inputUrl, options = {}) {
       }
     }
 
-    // Hard 404 / 410 on initial target
-    if ((hopResult.status === 404 || hopResult.status === 410) && hop === 0) {
-      return {
-        exists: false,
-        reachable: false,
-        status: hopResult.status,
-        probeStatus: `http_${hopResult.status}`,
-        finalUrl: currentUrl,
-        redirectChain
-      };
-    }
-
-    // HTTP 3xx redirect
+    // HTTP 3xx redirect (follow directly before doing a GET upgrade)
     if (hopResult.status >= 300 && hopResult.status < 400 && hopResult.location) {
       const nextUrl = resolveCandidateUrl(hopResult.location, currentUrl);
       if (!nextUrl || visited.has(nextUrl) || hop === maxHops) {
@@ -381,17 +371,18 @@ async function preflightResolve(inputUrl, options = {}) {
       continue;
     }
 
-    // Upgrade HEAD -> GET when HEAD returned 403/405/406/501 OR returned 2xx (need body & full CDN headers)
+    // Upgrade HEAD -> GET when HEAD didn't return body (including 403/404/405/406/2xx) to confirm status & inspect content
     if (hopResult.html === null) {
       try {
         const getResult = await fetchSingleHop(currentUrl, 'GET', timeoutMs, fetchImpl);
         hopResult = getResult;
 
-        if ((getResult.status === 404 || getResult.status === 410) && hop === 0) {
+        if (getResult.status === 404 || getResult.status === 410) {
           return {
             exists: false,
             reachable: false,
             status: getResult.status,
+            statusCode: getResult.status,
             probeStatus: `http_${getResult.status}`,
             finalUrl: currentUrl,
             redirectChain
@@ -446,12 +437,25 @@ async function preflightResolve(inputUrl, options = {}) {
     break;
   }
 
+  if (finalStatus === 404 || finalStatus === 410) {
+    return {
+      exists: false,
+      reachable: false,
+      status: finalStatus,
+      statusCode: finalStatus,
+      probeStatus: `http_${finalStatus}`,
+      finalUrl: currentUrl,
+      redirectChain
+    };
+  }
+
   const isHttpBlocked = typeof finalStatus === 'number' && (finalStatus === 403 || finalStatus === 405 || finalStatus === 429 || finalStatus >= 500);
 
   return {
     exists: true,
     reachable: !isHttpBlocked,
     status: finalStatus,
+    statusCode: typeof finalStatus === 'number' ? finalStatus : null,
     probeStatus: isHttpBlocked ? 'blocked_or_timeout' : 'ok',
     probeReason: isHttpBlocked ? `HTTP ${finalStatus} blocked automated probe` : null,
     finalUrl: currentUrl,
