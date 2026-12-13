@@ -15,6 +15,7 @@ const INTERVALS = {
 };
 
 let timers = {};
+let startupImmediate = null;
 
 async function refreshAll(force = false) {
   const tasks = [];
@@ -59,7 +60,8 @@ async function refreshAll(force = false) {
 
 function startScheduler() {
   // Fast startup: avoid full-table COUNT(*) scans on boot; inspect metadata asynchronously
-  setImmediate(() => {
+  startupImmediate = setImmediate(() => {
+    startupImmediate = null;
     refreshAll(false).catch(err => console.error('[FeedManager] Background refresh error:', err.message));
   });
 
@@ -73,6 +75,10 @@ function startScheduler() {
 }
 
 function stop() {
+  if (startupImmediate) {
+    clearImmediate(startupImmediate);
+    startupImmediate = null;
+  }
   Object.values(timers).forEach(clearInterval);
   timers = {};
 }

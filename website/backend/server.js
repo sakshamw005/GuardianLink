@@ -1847,7 +1847,8 @@ module.exports = {
   checkDomainAge,
   analyzeContent,
   analyzeRedirects,
-  checkSecurityHeaders
+  checkSecurityHeaders,
+  extensionSessions
 };
 
 if (require.main === module) {

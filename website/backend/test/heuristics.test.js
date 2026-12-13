@@ -22,7 +22,7 @@ const { extractApexDomain } = require('../lib/domainUtils');
 const { rdapLookup, clearCache } = require('../lib/rdap/rdapLookup');
 const { analyzeContent, analyzeHtmlContent } = require('../lib/contentAnalyzer');
 const heuristicsManager = require('../lib/heuristicsManager');
-const { app, scanWithVirusTotal, ensurePhaseFindings, buildHeuristicContext, checkURLReachability, checkSSL, checkDomainAge, analyzeRedirects, checkSecurityHeaders } = require('../server');
+const { app, scanWithVirusTotal, ensurePhaseFindings, buildHeuristicContext, checkURLReachability, checkSSL, checkDomainAge, analyzeRedirects, checkSecurityHeaders, extensionSessions } = require('../server');
 const { isPrivateOrLoopbackIP, checkLocalOrPrivateTarget, extractMetaOrJsRedirect, preflightResolve } = require('../lib/preflight');
 const { classifyUrl } = require('../lib/ml/mlEvaluator');
 const feedManager = require('../lib/feeds/feedManager');
@@ -787,6 +787,7 @@ test('HTTP 404/410 targets stop after preflight and return overallStatus=not_fou
   assert.equal(gone410.statusCode, 410);
 
   clearCache();
+  extensionSessions.set('test-ext-token', { sessionId: 'test', createdAt: Date.now() });
   const server = http.createServer(app);
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
@@ -800,7 +801,10 @@ test('HTTP 404/410 targets stop after preflight and return overallStatus=not_fou
       }),
       fetch(`http://127.0.0.1:${port}/api/scan/realtime`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-extension-token': 'test-ext-token'
+        },
         body: JSON.stringify({ url: 'https://johnsoncontrols.com/sakshamwadhwa' })
       })
     ]);
